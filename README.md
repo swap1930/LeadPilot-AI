@@ -1,0 +1,46 @@
+# LeadPilot AI
+
+**LeadPilot AI** is a search-first business discovery and responsible client outreach platform built from [design.md](./design.md) and [ARCHITECTURE.md](./ARCHITECTURE.md).
+
+## Features Implemented
+
+- **Search-First Discovery (`/search`)**: Search businesses by category and location (or browser geolocation with explicit consent prompt) powered by OpenStreetMap Nominatim + Overpass API, with interactive Leaflet + OpenStreetMap map view, saved/recent searches, and pagination.
+- **Honest Data & Trust Labelling**: Distinguishes `Website found`, `No website found (checked)`, `Website not checked`, and `Check failed`. Public emails, social links, and explicit WhatsApp links (`wa.me` / `api.whatsapp.com`) are extracted via DDGS + HTTPX + BeautifulSoup without fabricating contacts or assuming generic phone numbers are WhatsApp-enabled.
+- **Business Details & Research (`/businesses/:id`)**: Shows contact points with verification badges, sources, timestamps, manual contact correction, source evidence log, and an evidence-backed AI research summary.
+- **Prospects & Suppression (`/prospects`)**: Save businesses to your isolated account, add notes/tags, inspect channel eligibility, or exclude contacts (automatically hashed into `suppression_list`).
+- **Campaigns & Human-Approved Outreach (`/campaigns`)**: Create campaigns, generate personalized drafts via Hugging Face Inference API (with grounded template fallback), edit text, explicitly **Approve**, and send via authorized Gmail API OAuth2 or SMTP—never sending without approval or simulating fake sends.
+- **Inbox, Follow-ups & Real-Event Analytics (`/inbox`, `/follow-ups`, `/analytics`)**: Record and classify replies (with manual correction and automatic opt-out suppression), evaluate follow-ups due after a configurable no-response waiting window (APScheduler worker + API), and chart real collected events with Recharts.
+- **Settings & Privacy (`/settings`)**: Configure sender defaults, connect/disconnect Gmail OAuth or SMTP, inspect WhatsApp/Instagram setup requirements, export user data as JSON, or delete your account.
+
+---
+
+## Quick Start
+
+### 1. Backend (FastAPI + MongoDB / Local Fallback)
+
+```powershell
+cd backend
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+copy .env.example .env
+# Optional: set MONGODB_URI in .env for MongoDB Atlas (leave empty for local persistent JSON/mongomock mode)
+.venv\Scripts\python.exe -m uvicorn app.main:app --reload --port 8000
+```
+
+Run backend automated tests:
+
+```powershell
+cd backend
+.venv\Scripts\python.exe -m pytest -v
+```
+
+### 2. Frontend (React + Vite + Tailwind)
+
+```powershell
+cd frontend
+npm install
+copy .env.example .env
+npm run dev
+```
+
+Open `http://localhost:5173`, sign up for an account, and start searching on `/search`.

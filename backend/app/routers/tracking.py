@@ -1,0 +1,250 @@
+import uuid
+from datetime import timedelta
+from typing import Any, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, status
+
+from app.db import get_db, save_local_snapshot
+from app.schemas import (
+    FollowUpActionRequest,
+    FollowUpDraftRequest,
+    InboundReplyRecordRequest,
+    MessageClassificationRequest,
+)
+from app.security import get_current_user, utc_now
+from app.services.ai_service import generate_follow_up_draft
+from app.services.tracking_service import (
+    build_analytics_overview,
+    compute_follow_ups_due,
+    record_activity,
+    record_inbound_reply,
+)
+
+router = APIRouter(tags=["Tracking, Inbox, Follow-ups & Analytics"])
+
+
+@router.get("/api/inbox")
+def get_inbox(
+    classification: Optional[str] = None,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    db = get_db()
+    user_id = current_user["_id"]
+    query: dict[str, Any] = {"user_id": user_id}
+    if classification and classification != "all":
+        query["classification"] = classification
+
+    messages = list(db.messages.find(query).sort("created_at", -1).limit(150))
+    prospect_cache: dict[str, Any] = {}
+    biz_cache: dict[str, Any] = {}
+    enriched = []
+
+    for msg in messages:
+        pid = msg["prospect_id"]
+        if pid not in prospect_cache:
+            prospect_cache[pid] = db.prospects.find_one({"_id": pid, "user_id": user_id})
+        pros = prospect_cache[pid]
+        biz_name = "Unknown Business"
+        if pros:
+            bid = pros["business_id"]
+            if bid not in biz_cache:
+                biz_cache[bid] = db.businesses.find_one({"_id": bid})
+            if biz_cache[bid]:
+                biz_name = biz_cache[bid].get("name", biz_name)
+        enriched.append(
+            {
+                **msg,
+                "id": msg["_id"],
+                "business_name": biz_name,
+                "prospect_status": pros.get("status") if pros else None,
+            }
+        )
+    return {"messages": enriched}
+
+
+@router.post("/api/inbox/record-reply", status_code=status.HTTP_201_CREATED)
+def record_manual_or_synced_reply(
+    payload: InboundReplyRecordRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    db = get_db()
+    user_id = current_user["_id"]
+    prospect = db.prospects.find_one({"_id": payload.prospect_id, "user_id": user_id})
+    if not prospect:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Prospect not found")
+
+    msg = record_inbound_reply(
+        db,
+        user_id=user_id,
+        prospect=prospect,
+        channel=payload.channel,
+        content=payload.content.strip(),
+        campaign_id=payload.campaign_id,
+    )
+    return {"message": {**msg, "id": msg["_id"]}}
+
+
+@router.patch("/api/messages/{message_id}/classification")
+def update_message_classification(
+    message_id: str,
+    payload: MessageClassificationRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    db = get_db()
+    user_id = current_user["_id"]
+    msg = db.messages.find_one({"_id": message_id, "user_id": user_id})
+    if not msg:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found")
+
+    now = utc_now()
+    db.messages.update_one(
+        {"_id": message_id},
+        {
+            "$set": {
+                "classification": payload.classification,
+                "classification_source": "user_manual",
+                "classification_notes": payload.notes,
+                "updated_at": now,
+            }
+        },
+    )
+
+    prospect_status_map = {
+        "interested": "interested",
+        "meeting_requested": "interested",
+        "not_interested": "not_interested",
+        "converted": "converted",
+        "unsubscribed": "excluded",
+    }
+    if payload.classification in prospect_status_map:
+        new_p_status = prospect_status_map[payload.classification]
+        db.prospects.update_one(
+            {"_id": msg["prospect_id"], "user_id": user_id},
+            {
+                "$set": {
+                    "status": new_p_status,
+                    "excluded": new_p_status == "excluded",
+                    "updated_at": now,
+                }
+            },
+        )
+
+    record_activity(
+        db,
+        user_id=user_id,
+        prospect_id=msg["prospect_id"],
+        campaign_id=msg.get("campaign_id"),
+        activity_type="classification_updated",
+        details={"message_id": message_id, "classification": payload.classification, "notes": payload.notes},
+    )
+    save_local_snapshot()
+    updated = db.messages.find_one({"_id": message_id})
+    return {"message": {**updated, "id": updated["_id"]}}
+
+
+@router.get("/api/analytics/overview")
+def get_analytics_overview(current_user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    db = get_db()
+    return build_analytics_overview(db, current_user["_id"])
+
+
+@router.get("/api/follow-ups")
+def list_follow_ups(current_user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    db = get_db()
+    user_id = current_user["_id"]
+    due_items = compute_follow_ups_due(db, user_id)
+    drafts = list(
+        db.messages.find(
+            {
+                "user_id": user_id,
+                "is_follow_up": True,
+                "status": {"$in": ["draft", "awaiting_approval", "approved"]},
+            }
+        ).sort("created_at", -1)
+    )
+    for d in drafts:
+        d["id"] = d["_id"]
+    return {"due_follow_ups": due_items, "pending_drafts": drafts}
+
+
+@router.post("/api/follow-ups/draft", status_code=status.HTTP_201_CREATED)
+async def create_follow_up_draft(
+    payload: FollowUpDraftRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    db = get_db()
+    user_id = current_user["_id"]
+    prospect = db.prospects.find_one({"_id": payload.prospect_id, "user_id": user_id})
+    if not prospect:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Prospect not found")
+    business = db.businesses.find_one({"_id": prospect["business_id"]})
+    if not business:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Business not found")
+
+    settings = current_user.get("settings") or {}
+    draft = await generate_follow_up_draft(
+        business=business,
+        sender_name=current_user["name"],
+        sender_company=settings.get("company_name", ""),
+        context_note=payload.context_note or "",
+    )
+    now = utc_now()
+    msg_id = f"msg_{uuid.uuid4().hex[:12]}"
+    msg_doc = {
+        "_id": msg_id,
+        "user_id": user_id,
+        "campaign_id": payload.campaign_id,
+        "prospect_id": prospect["_id"],
+        "channel": payload.channel,
+        "direction": "outbound",
+        "subject": draft["subject"],
+        "content": draft["content"],
+        "generator": draft["generator"],
+        "status": "awaiting_approval",
+        "is_follow_up": True,
+        "idempotency_key": f"idem_fu_{uuid.uuid4().hex[:14]}",
+        "created_at": now,
+        "updated_at": now,
+    }
+    db.messages.insert_one(msg_doc)
+    save_local_snapshot()
+    return {"follow_up": {**msg_doc, "id": msg_id}}
+
+
+@router.post("/api/follow-ups/{follow_up_id}/approve")
+def approve_follow_up(
+    follow_up_id: str,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    db = get_db()
+    msg = db.messages.find_one({"_id": follow_up_id, "user_id": current_user["_id"], "is_follow_up": True})
+    if not msg:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Follow-up draft not found")
+    now = utc_now()
+    db.messages.update_one(
+        {"_id": follow_up_id},
+        {"$set": {"status": "approved", "approved_at": now, "updated_at": now}},
+    )
+    save_local_snapshot()
+    updated = db.messages.find_one({"_id": follow_up_id})
+    return {"follow_up": {**updated, "id": updated["_id"]}}
+
+
+@router.post("/api/follow-ups/{prospect_id}/snooze")
+def snooze_follow_up(
+    prospect_id: str,
+    payload: FollowUpActionRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    db = get_db()
+    prospect = db.prospects.find_one({"_id": prospect_id, "user_id": current_user["_id"]})
+    if not prospect:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Prospect not found")
+    days = payload.snooze_days or 3
+    until = utc_now() + timedelta(days=days)
+    db.prospects.update_one(
+        {"_id": prospect_id},
+        {"$set": {"follow_up_snoozed_until": until, "updated_at": utc_now()}},
+    )
+    save_local_snapshot()
+    return {"prospect_id": prospect_id, "snoozed_until": until}

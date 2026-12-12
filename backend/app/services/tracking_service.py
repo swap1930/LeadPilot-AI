@@ -1,0 +1,242 @@
+import uuid
+from datetime import timedelta
+from typing import Any, Optional
+
+from app.config import get_settings
+from app.db import save_local_snapshot
+from app.security import ensure_utc, utc_now
+from app.services.ai_service import classify_reply_text
+from app.services.outreach_service import add_suppression, get_prospect_target_contact
+
+
+def record_activity(
+    db: Any,
+    user_id: str,
+    prospect_id: str,
+    activity_type: str,
+    details: dict[str, Any],
+    campaign_id: Optional[str] = None,
+) -> dict[str, Any]:
+    doc = {
+        "_id": f"act_{uuid.uuid4().hex[:12]}",
+        "user_id": user_id,
+        "prospect_id": prospect_id,
+        "campaign_id": campaign_id,
+        "activity_type": activity_type,
+        "details": details,
+        "created_at": utc_now(),
+    }
+    db.activities.insert_one(doc)
+    save_local_snapshot()
+    return doc
+
+
+def record_inbound_reply(
+    db: Any,
+    user_id: str,
+    prospect: dict[str, Any],
+    channel: str,
+    content: str,
+    campaign_id: Optional[str] = None,
+    provider_message_id: Optional[str] = None,
+) -> dict[str, Any]:
+    now = utc_now()
+    suggested_class = classify_reply_text(content)
+    msg_doc = {
+        "_id": f"msg_{uuid.uuid4().hex[:12]}",
+        "user_id": user_id,
+        "campaign_id": campaign_id,
+        "prospect_id": prospect["_id"],
+        "channel": channel,
+        "direction": "inbound",
+        "subject": None,
+        "content": content,
+        "status": "reply_received",
+        "classification": suggested_class,
+        "classification_source": "ai_suggested",
+        "provider_message_id": provider_message_id,
+        "sent_at": now,
+        "delivered_at": now,
+        "created_at": now,
+        "updated_at": now,
+    }
+    db.messages.insert_one(msg_doc)
+
+    # Update prospect status based on classification
+    if suggested_class == "interested" or suggested_class == "meeting_requested":
+        db.prospects.update_one(
+            {"_id": prospect["_id"]},
+            {"$set": {"status": "interested", "updated_at": now}},
+        )
+    elif suggested_class == "not_interested":
+        db.prospects.update_one(
+            {"_id": prospect["_id"]},
+            {"$set": {"status": "not_interested", "updated_at": now}},
+        )
+    elif suggested_class == "unsubscribed":
+        db.prospects.update_one(
+            {"_id": prospect["_id"]},
+            {"$set": {"status": "excluded", "excluded": True, "updated_at": now}},
+        )
+        business = db.businesses.find_one({"_id": prospect["business_id"]})
+        if business:
+            target = get_prospect_target_contact(db, business, channel)
+            if target:
+                add_suppression(db, user_id, channel, target, reason="Recipient opted out via reply")
+
+    if campaign_id:
+        db.campaign_prospects.update_one(
+            {"campaign_id": campaign_id, "prospect_id": prospect["_id"]},
+            {"$set": {"status": "reply_received", "updated_at": now}},
+        )
+
+    record_activity(
+        db,
+        user_id=user_id,
+        prospect_id=prospect["_id"],
+        campaign_id=campaign_id,
+        activity_type="reply_received",
+        details={
+            "message_id": msg_doc["_id"],
+            "channel": channel,
+            "suggested_classification": suggested_class,
+        },
+    )
+    save_local_snapshot()
+    return msg_doc
+
+
+def compute_follow_ups_due(db: Any, user_id: str) -> list[dict[str, Any]]:
+    settings = get_settings()
+    now = utc_now()
+    user = db.users.find_one({"_id": user_id}) or {}
+    default_wait_days = (user.get("settings") or {}).get(
+        "default_no_response_days", settings.DEFAULT_NO_RESPONSE_DAYS
+    )
+
+    prospects = list(db.prospects.find({"user_id": user_id, "excluded": {"$ne": True}}))
+    due_items: list[dict[str, Any]] = []
+
+    for prospect in prospects:
+        if prospect.get("status") in ("not_interested", "converted", "excluded"):
+            continue
+        snoozed_until = prospect.get("follow_up_snoozed_until")
+        if snoozed_until and ensure_utc(snoozed_until) > now:
+            continue
+
+        msgs = list(
+            db.messages.find({"user_id": user_id, "prospect_id": prospect["_id"]}).sort("created_at", 1)
+        )
+        outbound_sent = [m for m in msgs if m.get("direction") == "outbound" and m.get("status") in ("sent", "delivered")]
+        inbound = [m for m in msgs if m.get("direction") == "inbound"]
+        if not outbound_sent or inbound:
+            continue
+
+        last_outbound = outbound_sent[-1]
+        sent_at = last_outbound.get("sent_at") or last_outbound.get("created_at")
+        if not sent_at:
+            continue
+        sent_at = ensure_utc(sent_at)
+
+        wait_days = default_wait_days
+        if last_outbound.get("campaign_id"):
+            camp = db.campaigns.find_one({"_id": last_outbound["campaign_id"], "user_id": user_id})
+            if camp and camp.get("follow_up_wait_days"):
+                wait_days = int(camp["follow_up_wait_days"])
+
+        due_at = sent_at + timedelta(days=wait_days)
+        if now >= due_at:
+            biz = db.businesses.find_one({"_id": prospect["business_id"]})
+            pending_follow_up = db.messages.find_one(
+                {
+                    "user_id": user_id,
+                    "prospect_id": prospect["_id"],
+                    "is_follow_up": True,
+                    "status": {"$in": ["draft", "awaiting_approval", "approved"]},
+                }
+            )
+            due_items.append(
+                {
+                    "prospect_id": prospect["_id"],
+                    "business_id": prospect["business_id"],
+                    "business_name": biz.get("name") if biz else "Unknown",
+                    "campaign_id": last_outbound.get("campaign_id"),
+                    "channel": last_outbound.get("channel", "email"),
+                    "last_sent_at": sent_at,
+                    "due_at": due_at,
+                    "wait_days": wait_days,
+                    "status": "no_response_follow_up_due",
+                    "pending_draft_id": pending_follow_up["_id"] if pending_follow_up else None,
+                }
+            )
+
+    return due_items
+
+
+def build_analytics_overview(db: Any, user_id: str) -> dict[str, Any]:
+    searches = list(db.saved_searches.find({"user_id": user_id}))
+    discovered_ids: set[str] = set()
+    for s in searches:
+        for bid in s.get("result_business_ids", []):
+            discovered_ids.add(bid)
+
+    prospects = list(db.prospects.find({"user_id": user_id}))
+    messages = list(db.messages.find({"user_id": user_id}))
+    campaigns = list(db.campaigns.find({"user_id": user_id}))
+    suppressed = db.suppression_list.count_documents({"user_id": user_id})
+
+    outbound = [m for m in messages if m.get("direction") == "outbound"]
+    inbound = [m for m in messages if m.get("direction") == "inbound"]
+
+    sent_count = sum(1 for m in outbound if m.get("status") in ("sent", "delivered", "bounced"))
+    delivered_count = sum(1 for m in outbound if m.get("status") == "delivered")
+    failed_count = sum(1 for m in outbound if m.get("status") == "failed")
+    bounced_count = sum(1 for m in outbound if m.get("status") == "bounced")
+    awaiting_approval_count = sum(1 for m in outbound if m.get("status") in ("draft", "awaiting_approval"))
+    follow_ups_sent = sum(1 for m in outbound if m.get("is_follow_up") and m.get("status") in ("sent", "delivered"))
+
+    interested_count = sum(
+        1 for p in prospects if p.get("status") == "interested"
+    )
+    converted_count = sum(
+        1 for p in prospects if p.get("status") == "converted"
+    )
+
+    campaign_breakdown = []
+    for camp in campaigns:
+        c_msgs = [m for m in outbound if m.get("campaign_id") == camp["_id"]]
+        c_replies = [m for m in inbound if m.get("campaign_id") == camp["_id"]]
+        campaign_breakdown.append(
+            {
+                "campaign_id": camp["_id"],
+                "name": camp["name"],
+                "channel": camp["channel"],
+                "sent": sum(1 for m in c_msgs if m.get("status") in ("sent", "delivered", "bounced")),
+                "delivered": sum(1 for m in c_msgs if m.get("status") == "delivered"),
+                "failed": sum(1 for m in c_msgs if m.get("status") == "failed"),
+                "replies": len(c_replies),
+            }
+        )
+
+    return {
+        "metrics": {
+            "businesses_discovered": len(discovered_ids),
+            "prospects_saved": len(prospects),
+            "awaiting_approval": awaiting_approval_count,
+            "messages_sent": sent_count,
+            "messages_delivered": delivered_count,
+            "messages_failed": failed_count,
+            "messages_bounced": bounced_count,
+            "replies_received": len(inbound),
+            "interested_prospects": interested_count,
+            "follow_ups_sent": follow_ups_sent,
+            "converted_clients": converted_count,
+            "suppressed_contacts": suppressed,
+        },
+        "campaign_breakdown": campaign_breakdown,
+        "measurement_notes": [
+            "All counts reflect recorded system and provider webhook events only.",
+            "Sent does not guarantee delivery; delivered counts update only when provider delivery events arrive.",
+            "Open and read rates are intentionally omitted because email/channel tracking pixels are not reliably supported.",
+        ],
+    }

@@ -1,0 +1,27 @@
+@import 'leaflet/dist/leaflet.css';
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+.leaflet-container {
+  font-family: inherit;
+  z-index: 1;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+}
+
+#root {
+  min-height: 100vh;
+}
+
+main {
+  min-width: 0;
+}
+
+main :where(input, select, textarea, button) {
+  max-width: 100%;
+}

@@ -1,0 +1,341 @@
+import hashlib
+import hmac
+import json
+from datetime import timedelta
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import get_settings
+from app.db import get_db, reset_db_for_tests
+from app.main import create_app
+from app.security import utc_now
+from app.services.enrichment_service import extract_contacts_from_html
+
+
+@pytest.fixture()
+def client():
+    reset_db_for_tests()
+    app = create_app()
+    with TestClient(app) as tc:
+        yield tc
+
+
+def _signup_and_headers(client: TestClient, email: str, name: str = "Test User") -> dict[str, str]:
+    resp = client.post(
+        "/api/auth/signup",
+        json={"name": name, "email": email, "password": "StrongPassword123!"},
+    )
+    assert resp.status_code == 201, resp.text
+    token = resp.json()["access_token"]
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_auth_and_user_isolation(client: TestClient):
+    headers_a = _signup_and_headers(client, "alice@example.com", "Alice")
+    headers_b = _signup_and_headers(client, "bob@example.com", "Bob")
+
+    # Seed a business directly
+    db = get_db()
+    db.businesses.insert_one(
+        {
+            "_id": "biz_test_1",
+            "name": "Spice Garden",
+            "normalized_name": "spice garden",
+            "category": "Restaurant",
+            "address": "FC Road, Pune",
+            "location": {"city": "Pune", "area": "FC Road"},
+            "website_status": "not_checked",
+            "email": "hello@spicegarden.example",
+            "phone": "+91-20-12345678",
+        }
+    )
+
+    # Alice saves prospect and creates campaign
+    p_resp = client.post("/api/prospects", json={"business_id": "biz_test_1", "notes": "Great fit"}, headers=headers_a)
+    assert p_resp.status_code == 201
+    prospect_id = p_resp.json()["prospect"]["id"]
+
+    c_resp = client.post(
+        "/api/campaigns",
+        json={"name": "Pune Restaurants", "channel": "email", "prospect_ids": [prospect_id]},
+        headers=headers_a,
+    )
+    assert c_resp.status_code == 201
+    campaign_id = c_resp.json()["campaign"]["id"]
+
+    # Bob cannot see or access Alice's prospect or campaign
+    bob_prospects = client.get("/api/prospects", headers=headers_b)
+    assert bob_prospects.status_code == 200
+    assert bob_prospects.json()["total"] == 0
+
+    assert client.get(f"/api/prospects/{prospect_id}", headers=headers_b).status_code == 404
+    assert client.get(f"/api/campaigns/{campaign_id}", headers=headers_b).status_code == 404
+
+
+def test_business_search_normalization_dedup_and_honest_website_status(client: TestClient):
+    headers = _signup_and_headers(client, "searcher@example.com", "Searcher")
+
+    mock_geo = {"lat": 18.5204, "lon": 73.8567, "display_name": "Pune, Maharashtra, India", "city": "Pune"}
+    mock_overpass = [
+        {
+            "type": "node",
+            "id": 101,
+            "lat": 18.521,
+            "lon": 73.857,
+            "tags": {
+                "name": "Good Luck Cafe",
+                "amenity": "cafe",
+                "addr:street": "FC Road",
+                "addr:city": "Pune",
+                "phone": "+91 20 2565 1111",
+            },
+        },
+        {
+            "type": "node",
+            "id": 102,
+            "lat": 18.522,
+            "lon": 73.858,
+            "tags": {
+                "name": "Good Luck Cafe",
+                "amenity": "cafe",
+                "addr:city": "Pune",
+            },
+        },
+        {
+            "type": "node",
+            "id": 103,
+            "lat": 18.523,
+            "lon": 73.859,
+            "tags": {
+                "name": "Vaishali Restaurant",
+                "amenity": "restaurant",
+                "website": "https://vaishali.example",
+                "email": "info@vaishali.example",
+            },
+        },
+    ]
+
+    with patch("app.routers.discovery.geocode_location", new=AsyncMock(return_value=mock_geo)), patch(
+        "app.routers.discovery.query_overpass_businesses", new=AsyncMock(return_value=mock_overpass)
+    ):
+        resp = client.post(
+            "/api/search/businesses",
+            json={"business_type": "restaurants", "location": "Pune", "save_search": True},
+            headers=headers,
+        )
+
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    # Deduplicated 3 elements into 2 unique businesses
+    assert data["total"] == 2
+    by_name = {r["name"]: r for r in data["results"]}
+
+    # Missing website tag in OSM must be 'not_checked', NOT 'no_website_found'
+    assert by_name["Good Luck Cafe"]["website_status"] == "not_checked"
+    assert by_name["Good Luck Cafe"]["whatsapp"] is None
+    assert by_name["Vaishali Restaurant"]["website_status"] == "website_found"
+    assert by_name["Vaishali Restaurant"]["email"] == "info@vaishali.example"
+
+    # Filter 'no_website_verified' must exclude 'not_checked' businesses
+    with patch("app.routers.discovery.geocode_location", new=AsyncMock(return_value=mock_geo)), patch(
+        "app.routers.discovery.query_overpass_businesses", new=AsyncMock(return_value=mock_overpass)
+    ):
+        filtered_resp = client.post(
+            "/api/search/businesses",
+            json={
+                "business_type": "restaurants",
+                "location": "Pune",
+                "filters": {"website_filter": "no_website_verified"},
+            },
+            headers=headers,
+        )
+    assert filtered_resp.status_code == 200
+    assert filtered_resp.json()["total"] == 0
+
+
+def test_html_contact_extraction_honesty():
+    html_no_wa = """
+    <html><body>
+      <a href="tel:+919876543210">Call Us</a>
+      <a href="mailto:Contact@CafePune.com">Email</a>
+      <a href="https://instagram.com/cafepune">IG</a>
+    </body></html>
+    """
+    parsed = extract_contacts_from_html(html_no_wa, "https://cafepune.com")
+    assert parsed["emails"] == ["contact@cafepune.com"]
+    assert parsed["phones"] == ["+919876543210"]
+    assert parsed["whatsapp_links"] == []  # Must NOT assume phone == WhatsApp
+    assert parsed["social_links"]["instagram"] == "https://instagram.com/cafepune"
+
+    html_with_wa = """
+    <html><body>
+      <a href="https://wa.me/919876543210">WhatsApp Us</a>
+    </body></html>
+    """
+    parsed_wa = extract_contacts_from_html(html_with_wa, "https://cafepune.com")
+    assert parsed_wa["whatsapp_links"] == ["https://wa.me/919876543210"]
+
+
+def test_outreach_approval_gate_suppression_duplicate_and_webhook(client: TestClient):
+    headers = _signup_and_headers(client, "founder@agency.com", "Founder")
+    db = get_db()
+    db.businesses.insert_one(
+        {
+            "_id": "biz_outreach_1",
+            "name": "Bistro Nine",
+            "normalized_name": "bistro nine",
+            "category": "Restaurant",
+            "address": "Koregaon Park, Pune",
+            "location": {"city": "Pune", "area": "Koregaon Park"},
+            "website_status": "no_website_found",
+            "email": "owner@bistronine.example",
+            "phone": "+91 20 8888 9999",
+            "social_profiles": {},
+        }
+    )
+
+    pros_id = client.post("/api/prospects", json={"business_id": "biz_outreach_1"}, headers=headers).json()["prospect"]["id"]
+    camp_id = client.post(
+        "/api/campaigns",
+        json={"name": "KP Outreach", "channel": "email", "prospect_ids": [pros_id]},
+        headers=headers,
+    ).json()["campaign"]["id"]
+
+    # Draft message
+    draft_resp = client.post(
+        "/api/outreach/draft",
+        json={"campaign_id": camp_id, "prospect_id": pros_id, "channel": "email", "use_ai": False},
+        headers=headers,
+    )
+    assert draft_resp.status_code == 201
+    msg_id = draft_resp.json()["message"]["id"]
+    assert draft_resp.json()["message"]["status"] == "awaiting_approval"
+    assert "Bistro Nine" in draft_resp.json()["message"]["content"]
+
+    # Attempting to send before approval MUST fail
+    unapproved_send = client.post(f"/api/outreach/{msg_id}/send", json={}, headers=headers)
+    assert unapproved_send.status_code == 400
+    assert "approval" in unapproved_send.json()["detail"].lower()
+
+    # Approve message
+    approve_resp = client.post(f"/api/outreach/{msg_id}/approve", headers=headers)
+    assert approve_resp.status_code == 200
+    assert approve_resp.json()["message"]["status"] == "approved"
+
+    # Attempting to send without connected email channel MUST fail honestly
+    disconnected_send = client.post(f"/api/outreach/{msg_id}/send", json={}, headers=headers)
+    assert disconnected_send.status_code == 400
+    assert "not connected" in disconnected_send.json()["detail"].lower()
+
+    # Connect Gmail OAuth (mocked token) and mock Gmail API HTTP send
+    conn_resp = client.post(
+        "/api/integrations/email/connect",
+        json={"provider": "gmail_oauth", "account_email": "founder@agency.com", "access_token": "tok_test_123"},
+        headers=headers,
+    )
+    assert conn_resp.status_code == 200
+
+    with patch("app.services.outreach_service._send_via_gmail_api", new=AsyncMock(return_value="gmail_msg_001")):
+        sent_resp = client.post(
+            f"/api/outreach/{msg_id}/send",
+            json={"idempotency_key": "idem_unique_1"},
+            headers=headers,
+        )
+        assert sent_resp.status_code == 200, sent_resp.text
+        assert sent_resp.json()["message"]["status"] == "sent"
+        assert sent_resp.json()["message"]["provider_message_id"] == "gmail_msg_001"
+
+        # Duplicate campaign draft + send for same prospect must be blocked by eligibility check
+        draft2 = client.post(
+            "/api/outreach/draft",
+            json={"campaign_id": camp_id, "prospect_id": pros_id, "channel": "email", "use_ai": False},
+            headers=headers,
+        )
+        assert draft2.json()["eligibility"]["eligible"] is False
+        msg2_id = draft2.json()["message"]["id"]
+        client.post(f"/api/outreach/{msg2_id}/approve", headers=headers)
+        dup_send = client.post(f"/api/outreach/{msg2_id}/send", json={}, headers=headers)
+        assert dup_send.status_code == 400
+
+    # Signed webhook updates delivery status and rejects bad signature
+    settings = get_settings()
+    wh_payload = json.dumps(
+        {
+            "event_id": "evt_deliv_1",
+            "provider_message_id": "gmail_msg_001",
+            "event_type": "delivered",
+        }
+    ).encode("utf-8")
+    sig = hmac.new(settings.WEBHOOK_SECRET.encode("utf-8"), wh_payload, hashlib.sha256).hexdigest()
+
+    bad_wh = client.post("/api/webhooks/gmail", content=wh_payload, headers={"X-Webhook-Signature": "bad"})
+    assert bad_wh.status_code == 401
+
+    good_wh = client.post(
+        "/api/webhooks/gmail",
+        content=wh_payload,
+        headers={"X-Webhook-Signature": f"sha256={sig}", "Content-Type": "application/json"},
+    )
+    assert good_wh.status_code == 200
+    assert good_wh.json()["status"] == "processed"
+
+    # Analytics reflects exact real event counts
+    analytics = client.get("/api/analytics/overview", headers=headers).json()
+    assert analytics["metrics"]["messages_sent"] == 1
+    assert analytics["metrics"]["messages_delivered"] == 1
+    assert analytics["metrics"]["prospects_saved"] == 1
+
+    # Opt-out reply automatically suppresses future outreach
+    reply_resp = client.post(
+        "/api/inbox/record-reply",
+        json={"prospect_id": pros_id, "campaign_id": camp_id, "channel": "email", "content": "Please unsubscribe me."},
+        headers=headers,
+    )
+    assert reply_resp.status_code == 201
+    assert reply_resp.json()["message"]["classification"] == "unsubscribed"
+    pros_after = client.get(f"/api/prospects/{pros_id}", headers=headers).json()["prospect"]
+    assert pros_after["excluded"] is True
+    assert pros_after["channel_eligibility"]["email"]["eligible"] is False
+
+
+def test_follow_up_waiting_period(client: TestClient):
+    headers = _signup_and_headers(client, "followup@agency.com", "FollowUp")
+    db = get_db()
+    db.businesses.insert_one(
+        {
+            "_id": "biz_fu_1",
+            "name": "Apex Gym",
+            "normalized_name": "apex gym",
+            "category": "Gym",
+            "address": "Baner, Pune",
+            "location": {"city": "Pune"},
+            "website_status": "not_checked",
+            "email": "info@apexgym.example",
+        }
+    )
+    pros_id = client.post("/api/prospects", json={"business_id": "biz_fu_1"}, headers=headers).json()["prospect"]["id"]
+    user = db.users.find_one({"email": "followup@agency.com"})
+
+    # Insert an outbound sent message from 6 days ago (beyond default 5-day wait)
+    old_time = utc_now() - timedelta(days=6)
+    db.messages.insert_one(
+        {
+            "_id": "msg_old_1",
+            "user_id": user["_id"],
+            "prospect_id": pros_id,
+            "channel": "email",
+            "direction": "outbound",
+            "content": "Initial note",
+            "status": "sent",
+            "sent_at": old_time,
+            "created_at": old_time,
+        }
+    )
+
+    fu_resp = client.get("/api/follow-ups", headers=headers)
+    assert fu_resp.status_code == 200
+    due = fu_resp.json()["due_follow_ups"]
+    assert len(due) == 1
+    assert due[0]["business_name"] == "Apex Gym"
