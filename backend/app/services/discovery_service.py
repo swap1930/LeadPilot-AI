@@ -1,8 +1,9 @@
+import json
 import logging
 import re
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, AsyncIterator, Optional
 
 import httpx
 
@@ -143,6 +144,69 @@ async def query_overpass_businesses(
         resp.raise_for_status()
         payload = resp.json()
     return payload.get("elements", [])
+
+
+async def stream_overpass_businesses(
+    business_type: str,
+    lat: float,
+    lon: float,
+    radius_meters: int,
+) -> AsyncIterator[dict[str, Any]]:
+    settings = get_settings()
+    query = _build_overpass_query(business_type, lat, lon, radius_meters)
+    headers = {"User-Agent": settings.NOMINATIM_USER_AGENT}
+    decoder = json.JSONDecoder()
+
+    async with httpx.AsyncClient(timeout=max(settings.HTTP_TIMEOUT_SECONDS, 25)) as client:
+        async with client.stream(
+            "POST",
+            settings.OVERPASS_ENDPOINT,
+            data={"data": query},
+            headers=headers,
+        ) as response:
+            response.raise_for_status()
+            buffer = ""
+            reading_elements = False
+            elements_finished = False
+
+            async for chunk in response.aiter_text():
+                buffer += chunk
+                while True:
+                    if not reading_elements:
+                        marker = buffer.find('"elements"')
+                        if marker < 0:
+                            buffer = buffer[-16:]
+                            break
+                        array_start = buffer.find("[", marker)
+                        if array_start < 0:
+                            buffer = buffer[marker:]
+                            break
+                        buffer = buffer[array_start + 1 :]
+                        reading_elements = True
+
+                    buffer = buffer.lstrip()
+                    if buffer.startswith(","):
+                        buffer = buffer[1:].lstrip()
+                    if buffer.startswith("]"):
+                        elements_finished = True
+                        break
+                    if not buffer:
+                        break
+
+                    try:
+                        element, consumed = decoder.raw_decode(buffer)
+                    except json.JSONDecodeError:
+                        break
+                    if not isinstance(element, dict):
+                        raise ValueError("Business search provider returned an invalid element.")
+                    yield element
+                    buffer = buffer[consumed:]
+
+                if elements_finished:
+                    return
+
+            if not reading_elements or not elements_finished:
+                raise ValueError("Business search provider returned an incomplete response.")
 
 
 def normalize_overpass_element(

@@ -1,3 +1,4 @@
+import json
 from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
@@ -355,6 +356,48 @@ def test_business_search_normalization_dedup_and_honest_website_status(client: T
         )
     assert filtered_resp.status_code == 200
     assert filtered_resp.json()["total"] == 0
+
+
+def test_streaming_business_search_returns_incremental_result_events(client: TestClient):
+    headers = _signup_and_headers(client, "stream-searcher@example.com", "Stream Searcher")
+    mock_geo = {"lat": 18.5204, "lon": 73.8567, "display_name": "Pune, Maharashtra, India", "city": "Pune"}
+    mock_elements = [
+        {
+            "type": "node",
+            "id": 201,
+            "lat": 18.521,
+            "lon": 73.857,
+            "tags": {"name": "First Cafe", "amenity": "cafe", "addr:city": "Pune"},
+        },
+        {
+            "type": "node",
+            "id": 202,
+            "lat": 18.522,
+            "lon": 73.858,
+            "tags": {"name": "Second Cafe", "amenity": "cafe", "addr:city": "Pune"},
+        },
+    ]
+
+    async def mock_stream(**_kwargs):
+        for element in mock_elements:
+            yield element
+
+    with patch("app.routers.discovery.geocode_location", new=AsyncMock(return_value=mock_geo)), patch(
+        "app.routers.discovery.stream_overpass_businesses", new=mock_stream
+    ):
+        response = client.post(
+            "/api/search/businesses/stream",
+            json={"business_type": "cafes", "location": "Pune"},
+            headers=headers,
+        )
+
+    assert response.status_code == 200, response.text
+    events = [json.loads(line) for line in response.text.splitlines()]
+    assert events[0]["type"] == "meta"
+    results = [event["business"] for event in events if event["type"] == "result"]
+    assert [business["name"] for business in results] == ["First Cafe", "Second Cafe"]
+    assert events[-1]["type"] == "complete"
+    assert events[-1]["total"] == 2
 
 
 def test_html_contact_extraction_honesty():

@@ -1,9 +1,12 @@
+import json
 import logging
 import uuid
 from typing import Any
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import StreamingResponse
 
 from app.db import get_db, save_local_snapshot
 from app.schemas import BusinessSearchRequest, ContactCorrectionRequest
@@ -17,6 +20,7 @@ from app.services.discovery_service import (
     geocode_location,
     normalize_overpass_element,
     query_overpass_businesses,
+    stream_overpass_businesses,
     upsert_business_and_contacts,
 )
 from app.services.enrichment_service import enrich_business_record
@@ -26,14 +30,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["Business Discovery"])
 
 
-@router.post("/api/search/businesses")
-async def search_businesses(
-    payload: BusinessSearchRequest,
-    current_user: dict[str, Any] = Depends(get_current_user),
-) -> dict[str, Any]:
-    db = get_db()
-    user_id = current_user["_id"]
-
+async def _resolve_search_location(payload: BusinessSearchRequest) -> tuple[float, float, str, str]:
     lat = payload.latitude
     lon = payload.longitude
     resolved_location = payload.location.strip() if payload.location else ""
@@ -58,10 +55,22 @@ async def search_businesses(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail=f"Location provider is currently unavailable. Please retry shortly ({type(exc).__name__}).",
             )
-    else:
-        if not resolved_location:
-            resolved_location = f"Nearby ({lat:.4f}, {lon:.4f})"
-            fallback_city = "Nearby"
+    elif not resolved_location:
+        resolved_location = f"Nearby ({lat:.4f}, {lon:.4f})"
+        fallback_city = "Nearby"
+
+    return lat, lon, resolved_location, fallback_city
+
+
+@router.post("/api/search/businesses")
+async def search_businesses(
+    payload: BusinessSearchRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    db = get_db()
+    user_id = current_user["_id"]
+
+    lat, lon, resolved_location, fallback_city = await _resolve_search_location(payload)
 
     try:
         elements = await query_overpass_businesses(
@@ -149,6 +158,134 @@ async def search_businesses(
         "source": "OpenStreetMap / Overpass API",
         "results": page_items,
     }
+
+
+@router.post("/api/search/businesses/stream")
+async def stream_search_businesses(
+    payload: BusinessSearchRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> StreamingResponse:
+    db = get_db()
+    user_id = current_user["_id"]
+    lat, lon, resolved_location, fallback_city = await _resolve_search_location(payload)
+    now = utc_now()
+    search_id = f"srch_{uuid.uuid4().hex[:12]}"
+
+    async def events():
+        yield json.dumps(
+            {
+                "type": "meta",
+                "business_type": payload.business_type.strip(),
+                "resolved_location": resolved_location,
+                "center": {"lat": lat, "lon": lon},
+                "page": payload.page,
+                "page_size": payload.page_size,
+                "source": "OpenStreetMap / Overpass API",
+            }
+        ) + "\n"
+
+        seen_osm: set[str] = set()
+        seen_names: set[tuple[str, str]] = set()
+        filtered_ids: list[str] = []
+        filtered_total = 0
+        start_idx = (payload.page - 1) * payload.page_size
+        end_idx = start_idx + payload.page_size
+
+        try:
+            async for element in stream_overpass_businesses(
+                business_type=payload.business_type,
+                lat=lat,
+                lon=lon,
+                radius_meters=payload.radius_meters,
+            ):
+                normalized = normalize_overpass_element(
+                    element,
+                    requested_category=payload.business_type,
+                    fallback_city=fallback_city,
+                    now=now,
+                )
+                if not normalized:
+                    continue
+
+                osm_id = (normalized.get("provider_ids") or {}).get("osm_id")
+                if osm_id and osm_id in seen_osm:
+                    continue
+                name_key = (
+                    normalized.get("normalized_name", ""),
+                    (normalized.get("location") or {}).get("city", "").lower(),
+                )
+                if name_key[0] and name_key in seen_names:
+                    continue
+                if osm_id:
+                    seen_osm.add(osm_id)
+                if name_key[0]:
+                    seen_names.add(name_key)
+
+                doc = upsert_business_and_contacts(db, normalized)
+                filtered = apply_search_filters(
+                    [doc],
+                    website_filter=payload.filters.website_filter or "all",
+                    has_email=bool(payload.filters.has_email),
+                    has_phone=bool(payload.filters.has_phone),
+                    min_rating=payload.filters.min_rating,
+                )
+                if not filtered:
+                    continue
+
+                filtered_ids.append(doc["_id"])
+                if start_idx <= filtered_total < end_idx:
+                    result = attach_contact_summary(db, doc, user_id=user_id)
+                    yield json.dumps(jsonable_encoder({"type": "result", "business": result})) + "\n"
+                filtered_total += 1
+
+            search_doc = {
+                "_id": search_id,
+                "user_id": user_id,
+                "business_type": payload.business_type.strip(),
+                "location": payload.location.strip() if payload.location else resolved_location,
+                "resolved_location": resolved_location,
+                "center": {"lat": lat, "lon": lon},
+                "radius_meters": payload.radius_meters,
+                "filters": payload.filters.model_dump(),
+                "result_business_ids": filtered_ids,
+                "result_count": filtered_total,
+                "is_saved": payload.save_search,
+                "source": "OpenStreetMap / Overpass API",
+                "created_at": now,
+            }
+            db.saved_searches.insert_one(search_doc)
+            save_local_snapshot()
+            yield json.dumps(
+                {
+                    "type": "complete",
+                    "search_id": search_id,
+                    "business_type": search_doc["business_type"],
+                    "resolved_location": resolved_location,
+                    "center": {"lat": lat, "lon": lon},
+                    "total": filtered_total,
+                    "page": payload.page,
+                    "page_size": payload.page_size,
+                    "source": search_doc["source"],
+                }
+            ) + "\n"
+        except httpx.HTTPError as exc:
+            yield json.dumps(
+                {
+                    "type": "error",
+                    "message": f"Business search provider (Overpass API) failed or timed out. Please retry ({type(exc).__name__}).",
+                }
+            ) + "\n"
+        except Exception:
+            logger.exception("Streaming business search failed")
+            yield json.dumps(
+                {"type": "error", "message": "Search could not be completed. Please retry."}
+            ) + "\n"
+
+    return StreamingResponse(
+        events(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.get("/api/searches")

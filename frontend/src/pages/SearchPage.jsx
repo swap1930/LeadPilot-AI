@@ -110,13 +110,77 @@ export default function SearchPage() {
           enrich_contacts: enrichContacts,
         },
       }
-      const { data } = await api.post('/api/search/businesses', payload)
-      setResults(data.results || [])
-      setSearchMeta(data)
+      if (payload.filters.enrich_contacts) {
+        const { data } = await api.post('/api/search/businesses', payload)
+        setResults(data.results || [])
+        setSearchMeta(data)
+      } else {
+        const token = localStorage.getItem('leadpilot_token')
+        const apiBaseURL = (api.defaults.baseURL || '').replace(/\/+$/, '')
+        const response = await fetch(`${apiBaseURL}/api/search/businesses/stream`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify(payload),
+        })
+
+        if (!response.ok) {
+          const errorData = await response.json()
+          const detail = errorData?.detail
+          throw new Error(
+            typeof detail === 'string'
+              ? detail
+              : Array.isArray(detail)
+              ? detail.map((item) => item.msg).join(', ')
+              : `Search failed (${response.status}).`
+          )
+        }
+        if (!response.body) throw new Error('Streaming search is not supported by this browser.')
+
+        const reader = response.body.getReader()
+        const decoder = new TextDecoder()
+        let buffer = ''
+        let completed = false
+
+        const handleEvent = (event) => {
+          if (event.type === 'meta') {
+            setSearchMeta({ ...event, total: null, search_id: null })
+          } else if (event.type === 'result') {
+            setResults((current) => [...current, event.business])
+          } else if (event.type === 'complete') {
+            completed = true
+            setSearchMeta(event)
+            setPage(targetPage)
+            loadSidebarData()
+          } else if (event.type === 'error') {
+            throw new Error(event.message || 'Search failed. Please try again.')
+          }
+        }
+
+        try {
+          while (true) {
+            const { value, done } = await reader.read()
+            buffer += decoder.decode(value || new Uint8Array(), { stream: !done })
+            const lines = buffer.split('\n')
+            buffer = lines.pop() || ''
+            for (const line of lines) {
+              if (line.trim()) handleEvent(JSON.parse(line))
+            }
+            if (done) break
+          }
+          if (buffer.trim()) handleEvent(JSON.parse(buffer))
+        } finally {
+          reader.releaseLock()
+        }
+        if (!completed) throw new Error('Search ended before all results were received.')
+      }
       setPage(targetPage)
-      loadSidebarData()
     } catch (err) {
-      setError(extractErrorMessage(err, 'Search failed. Please verify the location and try again.'))
+      setError(err instanceof Error
+        ? err.message
+        : extractErrorMessage(err, 'Search failed. Please verify the location and try again.'))
     } finally {
       setLoading(false)
     }
@@ -504,10 +568,27 @@ export default function SearchPage() {
             </section> : null
           ) : (
           <>
+          {showMap && searchMeta && (
+            <section className="rounded-2xl border border-slate-200 bg-white p-3 space-y-2">
+              <h2 className="text-sm font-semibold text-slate-900">Business map</h2>
+              {mapReadyForSearchId === searchMeta.search_id ? (
+                <Suspense
+                  fallback={<div className="h-[340px] rounded-xl border border-slate-200 bg-slate-50 animate-pulse" />}
+                >
+                  <BusinessMap center={searchMeta.center} businesses={results} height="340px" />
+                </Suspense>
+              ) : (
+                <div className="h-[340px] rounded-xl border border-slate-200 bg-slate-50 animate-pulse" />
+              )}
+            </section>
+          )}
           {searchMeta && (
             <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-slate-200 rounded-xl px-4 py-3">
               <div className="text-sm text-slate-700">
-                <span className="font-semibold text-slate-900">{searchMeta.total}</span> results for{' '}
+                <span className="font-semibold text-slate-900">
+                  {searchMeta.total == null ? `${results.length} loaded` : searchMeta.total}
+                </span>{' '}
+                {searchMeta.total == null ? '· Searching' : 'results'} for{' '}
                 <span className="font-medium">{searchMeta.business_type}</span> in{' '}
                 <span className="font-medium">{searchMeta.resolved_location}</span>
                 <span className="ml-2 text-xs text-slate-500">· Source: {searchMeta.source || 'OpenStreetMap'}</span>
@@ -526,7 +607,7 @@ export default function SearchPage() {
             </div>
           )}
 
-          {loading ? (
+          {loading && results.length === 0 ? (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {[1, 2, 3, 4].map((n) => (
                 <div key={n} className="bg-white border border-slate-200 rounded-2xl p-5 animate-pulse space-y-3">
@@ -699,20 +780,6 @@ export default function SearchPage() {
               </p>
             </div>
           ) : null}
-          {showMap && searchMeta && (
-            <section className="rounded-2xl border border-slate-200 bg-white p-3 space-y-2">
-              <h2 className="text-sm font-semibold text-slate-900">Business map</h2>
-              {mapReadyForSearchId === searchMeta.search_id ? (
-                <Suspense
-                  fallback={<div className="h-[340px] rounded-xl border border-slate-200 bg-slate-50 animate-pulse" />}
-                >
-                  <BusinessMap center={searchMeta.center} businesses={results} height="340px" />
-                </Suspense>
-              ) : (
-                <div className="h-[340px] rounded-xl border border-slate-200 bg-slate-50 animate-pulse" />
-              )}
-            </section>
-          )}
           </>
           )}
         </div>
