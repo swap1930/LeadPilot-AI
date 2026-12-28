@@ -43,6 +43,10 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
+    @app.get("/")
+    def root() -> dict[str, str]:
+        return {"status": "ok", "service": settings.APP_NAME, "health": "/api/health"}
+
     @app.get("/api/health")
     def health() -> dict[str, str]:
         return {"status": "ok", "service": settings.APP_NAME}
