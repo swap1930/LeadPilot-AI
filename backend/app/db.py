@@ -72,6 +72,22 @@ def _ensure_indexes(db: Any) -> None:
     db.automation_jobs.create_index([("status", ASCENDING), ("run_at", ASCENDING)])
 
 
+def _normalize_mongodb_uri(uri: str) -> str:
+    normalized_uri = uri.strip()
+    if normalized_uri.upper().startswith("MONGODB_URI="):
+        normalized_uri = normalized_uri.split("=", 1)[1].strip()
+    if len(normalized_uri) >= 2 and normalized_uri[0] == normalized_uri[-1] and normalized_uri[0] in {"'", '"'}:
+        normalized_uri = normalized_uri[1:-1].strip()
+    if normalized_uri.startswith(("mongodb://", "mongodb+srv://")):
+        return normalized_uri
+    if ".mongodb.net" in normalized_uri and "://" not in normalized_uri:
+        return f"mongodb+srv://{normalized_uri}"
+    raise ValueError(
+        "Invalid MONGODB_URI. Set it to the full MongoDB Atlas connection string, "
+        "beginning with 'mongodb+srv://' or 'mongodb://'."
+    )
+
+
 def load_local_snapshot(db: Any, path: str) -> None:
     file_path = Path(path)
     if not file_path.exists():
@@ -113,14 +129,7 @@ def init_db(force_mock: bool = False) -> Any:
         if _db is not None and not force_mock:
             return _db
         if settings.MONGODB_URI and not force_mock:
-            mongodb_uri = settings.MONGODB_URI.strip()
-            if len(mongodb_uri) >= 2 and mongodb_uri[0] == mongodb_uri[-1] and mongodb_uri[0] in {"'", '"'}:
-                mongodb_uri = mongodb_uri[1:-1].strip()
-            if not mongodb_uri.startswith(("mongodb://", "mongodb+srv://")):
-                raise ValueError(
-                    "Invalid MONGODB_URI. Set it to the MongoDB connection string from Atlas, "
-                    "beginning with 'mongodb+srv://' or 'mongodb://', without surrounding quotes."
-                )
+            mongodb_uri = _normalize_mongodb_uri(settings.MONGODB_URI)
             _client = MongoClient(mongodb_uri, serverSelectionTimeoutMS=5000)
             _client.admin.command("ping")
             _db = _client[settings.MONGODB_DB_NAME]
