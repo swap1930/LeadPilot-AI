@@ -11,8 +11,8 @@ class Settings(BaseSettings):
 
     APP_NAME: str = "LeadPilot AI"
     ENVIRONMENT: str = "development"
-    FRONTEND_URL: str = "http://localhost:5173"
-    CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
+    FRONTEND_URL: str = "https://leadpilot-ai-lemon.vercel.app"
+    CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173,https://leadpilot-ai-lemon.vercel.app"
 
     MONGODB_URI: str = ""
     MONGODB_DB_NAME: str = "leadpilot_ai"
