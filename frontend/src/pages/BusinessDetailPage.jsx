@@ -149,7 +149,7 @@ export default function BusinessDetailPage() {
           ) : (
             <>
               <Link
-                to={`/campaigns?composeProspect=${prospect.id}`}
+                to={`/composer?composeProspect=${prospect.id}`}
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 text-white text-sm font-medium hover:bg-blue-700"
               >
                 <Send className="w-4 h-4" />

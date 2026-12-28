@@ -213,6 +213,19 @@ def toggle_save_search(
     return {"search_id": search_id, "is_saved": new_val}
 
 
+@router.delete("/api/searches/{search_id}")
+def delete_search(
+    search_id: str,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, str]:
+    db = get_db()
+    result = db.saved_searches.delete_one({"_id": search_id, "user_id": current_user["_id"]})
+    if result.deleted_count == 0:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Search not found")
+    save_local_snapshot()
+    return {"status": "deleted", "search_id": search_id}
+
+
 @router.get("/api/businesses/{business_id}")
 def get_business_details(
     business_id: str,

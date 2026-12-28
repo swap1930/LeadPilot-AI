@@ -67,7 +67,7 @@ def create_campaign(
     db.campaigns.insert_one(doc)
 
     added = 0
-    for pid in payload.prospect_ids:
+    for pid in dict.fromkeys(payload.prospect_ids):
         prospect = db.prospects.find_one({"_id": pid, "user_id": user_id})
         if prospect:
             db.campaign_prospects.update_one(
@@ -136,6 +136,31 @@ def get_campaign_detail(
     }
 
 
+@router.delete("/api/campaigns/{campaign_id}")
+def delete_campaign(
+    campaign_id: str,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, str]:
+    db = get_db()
+    user_id = current_user["_id"]
+    campaign = db.campaigns.find_one({"_id": campaign_id, "user_id": user_id})
+    if not campaign:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Campaign not found")
+
+    db.campaign_prospects.delete_many({"campaign_id": campaign_id, "user_id": user_id})
+    db.messages.update_many(
+        {"campaign_id": campaign_id, "user_id": user_id},
+        {"$set": {"campaign_id": None}},
+    )
+    db.activities.update_many(
+        {"campaign_id": campaign_id, "user_id": user_id},
+        {"$set": {"campaign_id": None}},
+    )
+    db.campaigns.delete_one({"_id": campaign_id, "user_id": user_id})
+    save_local_snapshot()
+    return {"status": "deleted", "campaign_id": campaign_id}
+
+
 @router.post("/api/campaigns/{campaign_id}/prospects")
 def add_prospects_to_campaign(
     campaign_id: str,
@@ -150,7 +175,7 @@ def add_prospects_to_campaign(
 
     now = utc_now()
     added_ids: list[str] = []
-    for pid in payload.prospect_ids:
+    for pid in dict.fromkeys(payload.prospect_ids):
         pros = db.prospects.find_one({"_id": pid, "user_id": user_id})
         if not pros:
             continue
@@ -173,6 +198,37 @@ def add_prospects_to_campaign(
     return {"campaign_id": campaign_id, "added_prospect_ids": added_ids}
 
 
+@router.delete("/api/campaigns/{campaign_id}/prospects/{prospect_id}")
+def remove_prospect_from_campaign(
+    campaign_id: str,
+    prospect_id: str,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, str]:
+    db = get_db()
+    user_id = current_user["_id"]
+    campaign = db.campaigns.find_one({"_id": campaign_id, "user_id": user_id})
+    if not campaign:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Campaign not found")
+
+    membership = db.campaign_prospects.find_one(
+        {"campaign_id": campaign_id, "prospect_id": prospect_id, "user_id": user_id}
+    )
+    if not membership:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Business is not in this campaign")
+
+    db.campaign_prospects.delete_one({"_id": membership["_id"], "user_id": user_id})
+    db.messages.update_many(
+        {"campaign_id": campaign_id, "prospect_id": prospect_id, "user_id": user_id},
+        {"$set": {"campaign_id": None}},
+    )
+    db.activities.update_many(
+        {"campaign_id": campaign_id, "prospect_id": prospect_id, "user_id": user_id},
+        {"$set": {"campaign_id": None}},
+    )
+    save_local_snapshot()
+    return {"status": "removed", "campaign_id": campaign_id, "prospect_id": prospect_id}
+
+
 @router.post("/api/outreach/draft", status_code=status.HTTP_201_CREATED)
 async def create_outreach_draft(
     payload: OutreachDraftRequest,
@@ -193,19 +249,21 @@ async def create_outreach_draft(
         campaign = db.campaigns.find_one({"_id": payload.campaign_id, "user_id": user_id})
         if not campaign:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Campaign not found")
-        db.campaign_prospects.update_one(
-            {"campaign_id": payload.campaign_id, "prospect_id": prospect["_id"]},
+        membership = db.campaign_prospects.find_one(
             {
-                "$setOnInsert": {
-                    "_id": f"cp_{uuid.uuid4().hex[:12]}",
-                    "user_id": user_id,
-                    "campaign_id": payload.campaign_id,
-                    "prospect_id": prospect["_id"],
-                    "status": "drafted",
-                    "added_at": utc_now(),
-                }
-            },
-            upsert=True,
+                "campaign_id": payload.campaign_id,
+                "prospect_id": prospect["_id"],
+                "user_id": user_id,
+            }
+        )
+        if not membership:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Add this business to the campaign before drafting outreach.",
+            )
+        db.campaign_prospects.update_one(
+            {"campaign_id": payload.campaign_id, "prospect_id": prospect["_id"], "user_id": user_id},
+            {"$set": {"status": "drafted", "updated_at": utc_now()}},
         )
 
     contacts = list(db.contact_points.find({"business_id": business["_id"]}))

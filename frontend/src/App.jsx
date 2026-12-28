@@ -6,6 +6,7 @@ import SearchPage from './pages/SearchPage'
 import BusinessDetailPage from './pages/BusinessDetailPage'
 import ProspectsPage from './pages/ProspectsPage'
 import CampaignsPage from './pages/CampaignsPage'
+import ComposerPage from './pages/ComposerPage'
 import InboxPage from './pages/InboxPage'
 import FollowUpsPage from './pages/FollowUpsPage'
 import AnalyticsPage from './pages/AnalyticsPage'
@@ -49,6 +50,7 @@ export default function App() {
             <Route path="businesses/:id" element={<BusinessDetailPage />} />
             <Route path="prospects" element={<ProspectsPage />} />
             <Route path="campaigns" element={<CampaignsPage />} />
+            <Route path="composer" element={<ComposerPage />} />
             <Route path="inbox" element={<InboxPage />} />
             <Route path="follow-ups" element={<FollowUpsPage />} />
             <Route path="analytics" element={<AnalyticsPage />} />

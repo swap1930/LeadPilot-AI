@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import { Download, Trash2, CheckCircle2, PlugZap } from 'lucide-react'
 import { api, extractErrorMessage } from '../api/client'
 import { useAuth } from '../context/AuthContext'
+import ConfirmDialog from '../components/ConfirmDialog'
 
 export default function SettingsPage() {
   const { user, setUser, logout } = useAuth()
@@ -21,6 +22,8 @@ export default function SettingsPage() {
   const [smtpPassword, setSmtpPassword] = useState('')
   const [statusMsg, setStatusMsg] = useState('')
   const [error, setError] = useState('')
+  const [confirmDeleteAccount, setConfirmDeleteAccount] = useState(false)
+  const [deletingAccount, setDeletingAccount] = useState(false)
 
   const loadIntegrations = async () => {
     try {
@@ -109,20 +112,35 @@ export default function SettingsPage() {
   }
 
   const handleDeleteAccount = async () => {
-    if (!window.confirm('Permanently delete your account and all saved prospects, campaigns, and messages?')) {
-      return
-    }
+    setConfirmDeleteAccount(true)
+  }
+
+  const handleConfirmDeleteAccount = async () => {
+    if (deletingAccount) return
+    setDeletingAccount(true)
+    setError('')
     try {
       await api.delete('/api/settings/account')
       await logout()
       navigate('/signup')
     } catch (err) {
       setError(extractErrorMessage(err))
+    } finally {
+      setDeletingAccount(false)
     }
   }
 
   return (
     <div className="space-y-6 max-w-4xl">
+      <ConfirmDialog
+        open={confirmDeleteAccount}
+        title="Permanently delete your account?"
+        message="This deletes your account and all saved prospects, campaigns, and messages. This action cannot be undone."
+        confirmLabel="Delete account"
+        pending={deletingAccount}
+        onConfirm={handleConfirmDeleteAccount}
+        onCancel={() => setConfirmDeleteAccount(false)}
+      />
       <div>
         <h1 className="text-xl font-bold text-slate-900">Settings & Integrations</h1>
         <p className="text-sm text-slate-600">Configure your profile, AI provider, authorized messaging channels, and privacy controls.</p>

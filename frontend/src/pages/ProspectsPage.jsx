@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Search, ShieldAlert, Send, Trash2, CheckCircle2, XCircle } from 'lucide-react'
+import { Search, ShieldAlert, Send, Trash2, CheckCircle2, XCircle, Pencil, Plus } from 'lucide-react'
 import { api, extractErrorMessage } from '../api/client'
 import { WebsiteStatusBadge } from '../components/StatusBadge'
 
@@ -13,6 +13,7 @@ export default function ProspectsPage() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [editingNotes, setEditingNotes] = useState({})
+  const [editingNoteIds, setEditingNoteIds] = useState([])
 
   const load = async () => {
     setLoading(true)
@@ -40,6 +41,34 @@ export default function ProspectsPage() {
     } catch (err) {
       setError(extractErrorMessage(err))
     }
+  }
+
+  const handleSaveNote = async (prospectId) => {
+    const notes = editingNotes[prospectId] || ''
+    setError('')
+    try {
+      await api.patch(`/api/prospects/${prospectId}`, { notes })
+      setProspects((current) => current.map((prospect) =>
+        prospect.id === prospectId ? { ...prospect, notes } : prospect
+      ))
+      setEditingNoteIds((current) => current.filter((id) => id !== prospectId))
+      setEditingNotes((current) => {
+        const next = { ...current }
+        delete next[prospectId]
+        return next
+      })
+    } catch (err) {
+      setError(extractErrorMessage(err))
+    }
+  }
+
+  const handleCancelNoteEdit = (prospectId) => {
+    setEditingNoteIds((current) => current.filter((id) => id !== prospectId))
+    setEditingNotes((current) => {
+      const next = { ...current }
+      delete next[prospectId]
+      return next
+    })
   }
 
   const handleExclude = async (prospectId) => {
@@ -122,6 +151,7 @@ export default function ProspectsPage() {
             const biz = p.business || {}
             const emailElig = p.channel_eligibility?.email
             const noteVal = editingNotes[p.id] !== undefined ? editingNotes[p.id] : p.notes || ''
+            const isEditingNote = editingNoteIds.includes(p.id)
             return (
               <div key={p.id} className="bg-white border border-slate-200 rounded-2xl p-5 space-y-3">
                 <div className="flex flex-wrap items-start justify-between gap-3">
@@ -171,7 +201,7 @@ export default function ProspectsPage() {
                       ))}
                     </select>
                     <Link
-                      to={`/campaigns?composeProspect=${p.id}`}
+                      to={`/composer?composeProspect=${p.id}`}
                       className="px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-medium hover:bg-blue-700 inline-flex items-center gap-1"
                     >
                       <Send className="w-3.5 h-3.5" />
@@ -196,20 +226,54 @@ export default function ProspectsPage() {
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
-                  <input
-                    type="text"
-                    value={noteVal}
-                    onChange={(e) => setEditingNotes((prev) => ({ ...prev, [p.id]: e.target.value }))}
-                    placeholder="Add research notes..."
-                    className="flex-1 min-w-[200px] px-3 py-1.5 rounded-lg border border-slate-200 text-xs"
-                  />
-                  <button
-                    onClick={() => handleUpdate(p.id, { notes: noteVal })}
-                    className="px-3 py-1.5 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                  >
-                    Save note
-                  </button>
+                <div className="pt-2 border-t border-slate-100">
+                  {isEditingNote ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        autoFocus
+                        value={noteVal}
+                        onChange={(e) => setEditingNotes((prev) => ({ ...prev, [p.id]: e.target.value }))}
+                        placeholder="Add research notes..."
+                        className="flex-1 min-w-[200px] px-3 py-2 rounded-lg border border-slate-200 text-sm"
+                      />
+                      <button
+                        onClick={() => handleSaveNote(p.id)}
+                        className="px-3 py-2 rounded-lg bg-blue-600 text-xs font-medium text-white hover:bg-blue-700"
+                      >
+                        Save note
+                      </button>
+                      <button
+                        onClick={() => handleCancelNoteEdit(p.id)}
+                        className="px-3 py-2 rounded-lg border border-slate-200 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : p.notes ? (
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <p className="min-w-0 flex-1 whitespace-pre-line text-sm text-slate-600">{p.notes}</p>
+                      <button
+                        onClick={() => {
+                          setEditingNotes((current) => ({ ...current, [p.id]: p.notes }))
+                          setEditingNoteIds((current) => [...current, p.id])
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                      >
+                        <Pencil className="h-3.5 w-3.5" /> Edit note
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      onClick={() => {
+                        setEditingNotes((current) => ({ ...current, [p.id]: '' }))
+                        setEditingNoteIds((current) => [...current, p.id])
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      <Plus className="h-3.5 w-3.5" /> Add note
+                    </button>
+                  )}
                 </div>
               </div>
             )

@@ -1,49 +1,50 @@
 import { useEffect, useState } from 'react'
-import { useSearchParams } from 'react-router-dom'
-import { Plus, Send, CheckCircle2, Sparkles, AlertTriangle, Loader2 } from 'lucide-react'
+import { Link } from 'react-router-dom'
+import { Plus, Trash2 } from 'lucide-react'
 import { api, extractErrorMessage } from '../api/client'
 import { MessageStatusBadge } from '../components/StatusBadge'
+import ConfirmDialog from '../components/ConfirmDialog'
 
 export default function CampaignsPage() {
-  const [searchParams] = useSearchParams()
-  const preselectedProspectId = searchParams.get('composeProspect') || ''
-
   const [campaigns, setCampaigns] = useState([])
   const [selectedCampaign, setSelectedCampaign] = useState(null)
   const [prospects, setProspects] = useState([])
-  const [integrations, setIntegrations] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [info, setInfo] = useState('')
-
-  // Create campaign form
   const [newName, setNewName] = useState('')
   const [newChannel, setNewChannel] = useState('email')
   const [newOffer, setNewOffer] = useState('')
+  const [selectedProspectIds, setSelectedProspectIds] = useState([])
+  const [addProspectId, setAddProspectId] = useState('')
+  const [confirmAction, setConfirmAction] = useState(null)
+  const [confirming, setConfirming] = useState(false)
 
-  // Outreach composer state
-  const [composeProspectId, setComposeProspectId] = useState(preselectedProspectId)
-  const [composeTone, setComposeTone] = useState('professional')
-  const [draftResult, setDraftResult] = useState(null)
-  const [editSubject, setEditSubject] = useState('')
-  const [editContent, setEditContent] = useState('')
-  const [drafting, setDrafting] = useState(false)
-  const [sendingId, setSendingId] = useState('')
+  const loadCampaigns = async () => {
+    const { data } = await api.get('/api/campaigns')
+    setCampaigns(data.campaigns || [])
+    return data.campaigns || []
+  }
 
-  const loadAll = async () => {
+  const loadCampaignDetail = async (campaignId) => {
+    const { data } = await api.get(`/api/campaigns/${campaignId}`)
+    setSelectedCampaign(data)
+    return data
+  }
+
+  const loadPage = async () => {
     setLoading(true)
+    setError('')
     try {
-      const [cRes, pRes, iRes] = await Promise.all([
+      const [campaignRes, prospectRes] = await Promise.all([
         api.get('/api/campaigns'),
         api.get('/api/prospects'),
-        api.get('/api/integrations'),
       ])
-      const camps = cRes.data.campaigns || []
-      setCampaigns(camps)
-      setProspects(pRes.data.prospects || [])
-      setIntegrations(iRes.data.integrations || [])
-      if (camps.length > 0 && !selectedCampaign) {
-        await loadCampaignDetail(camps[0].id)
+      const campaignList = campaignRes.data.campaigns || []
+      setCampaigns(campaignList)
+      setProspects(prospectRes.data.prospects || [])
+      if (campaignList.length > 0) {
+        await loadCampaignDetail(campaignList[0].id)
       }
     } catch (err) {
       setError(extractErrorMessage(err))
@@ -52,343 +53,312 @@ export default function CampaignsPage() {
     }
   }
 
-  const loadCampaignDetail = async (cid) => {
-    try {
-      const { data } = await api.get(`/api/campaigns/${cid}`)
-      setSelectedCampaign(data)
-    } catch (err) {
-      setError(extractErrorMessage(err))
-    }
-  }
-
   useEffect(() => {
-    loadAll()
+    loadPage()
   }, [])
 
-  const handleCreateCampaign = async (e) => {
-    e.preventDefault()
+  const handleCreateCampaign = async (event) => {
+    event.preventDefault()
     setError('')
+    setInfo('')
     try {
       const { data } = await api.post('/api/campaigns', {
         name: newName,
         channel: newChannel,
         offer_summary: newOffer,
-        prospect_ids: composeProspectId ? [composeProspectId] : [],
+        prospect_ids: selectedProspectIds,
       })
       setNewName('')
       setNewOffer('')
-      await loadAll()
+      setSelectedProspectIds([])
+      await loadCampaigns()
       await loadCampaignDetail(data.campaign.id)
+      setInfo('Campaign created.')
     } catch (err) {
       setError(extractErrorMessage(err))
     }
   }
 
-  const handleGenerateDraft = async () => {
-    if (!composeProspectId) {
-      setError('Please select a prospect to compose a message for.')
-      return
-    }
+  const handleAddBusiness = async () => {
+    if (!selectedCampaign || !addProspectId) return
     setError('')
     setInfo('')
-    setDrafting(true)
     try {
-      const channel = selectedCampaign?.campaign?.channel || 'email'
-      const { data } = await api.post('/api/outreach/draft', {
-        campaign_id: selectedCampaign?.campaign?.id || null,
-        prospect_id: composeProspectId,
-        channel,
-        offer_summary: selectedCampaign?.campaign?.offer_summary || '',
-        tone: composeTone,
-        use_ai: true,
+      await api.post(`/api/campaigns/${selectedCampaign.campaign.id}/prospects`, {
+        prospect_ids: [addProspectId],
       })
-      setDraftResult(data)
-      setEditSubject(data.message.subject || '')
-      setEditContent(data.message.content || '')
-      if (selectedCampaign?.campaign?.id) {
-        await loadCampaignDetail(selectedCampaign.campaign.id)
+      await Promise.all([loadCampaigns(), loadCampaignDetail(selectedCampaign.campaign.id)])
+      setAddProspectId('')
+      setInfo('Business added to campaign.')
+    } catch (err) {
+      setError(extractErrorMessage(err))
+    }
+  }
+
+  const handleRemoveBusiness = async (member) => {
+    const businessName = member.business?.name || 'this business'
+    setConfirmAction({
+      type: 'remove-business',
+      member,
+      title: 'Remove business from campaign?',
+      message: `Remove ${businessName} from this campaign? Its messages will remain in Inbox.`,
+      confirmLabel: 'Remove business',
+    })
+  }
+
+  const handleDeleteCampaign = async () => {
+    if (!selectedCampaign) return
+    setConfirmAction({
+      type: 'delete-campaign',
+      campaignId: selectedCampaign.campaign.id,
+      campaignName: selectedCampaign.campaign.name,
+      title: 'Delete campaign?',
+      message: `Delete "${selectedCampaign.campaign.name}"? Businesses will remain saved, and its messages will remain in Inbox.`,
+      confirmLabel: 'Delete campaign',
+    })
+  }
+
+  const handleConfirmAction = async () => {
+    if (!confirmAction || confirming) return
+    setError('')
+    setInfo('')
+    setConfirming(true)
+    try {
+      if (confirmAction.type === 'remove-business') {
+        const campaignId = selectedCampaign.campaign.id
+        const memberId = confirmAction.member.id
+        const businessName = confirmAction.member.business?.name || 'Business'
+        await api.delete(`/api/campaigns/${campaignId}/prospects/${memberId}`)
+        await Promise.all([loadCampaigns(), loadCampaignDetail(campaignId)])
+        setInfo(`${businessName} removed from campaign.`)
+      } else {
+        await api.delete(`/api/campaigns/${confirmAction.campaignId}`)
+        const remainingCampaigns = await loadCampaigns()
+        if (remainingCampaigns.length > 0) {
+          await loadCampaignDetail(remainingCampaigns[0].id)
+        } else {
+          setSelectedCampaign(null)
+        }
+        setInfo(`Campaign "${confirmAction.campaignName}" deleted.`)
       }
+      setConfirmAction(null)
     } catch (err) {
       setError(extractErrorMessage(err))
     } finally {
-      setDrafting(false)
+      setConfirming(false)
     }
   }
-
-  const handleSaveAndApprove = async (msgId) => {
-    setError('')
-    setInfo('')
-    try {
-      if (draftResult?.message?.id === msgId) {
-        await api.patch(`/api/outreach/${msgId}`, { subject: editSubject, content: editContent })
-      }
-      const { data } = await api.post(`/api/outreach/${msgId}/approve`)
-      if (draftResult?.message?.id === msgId) {
-        setDraftResult((prev) => ({ ...prev, message: data.message }))
-      }
-      setInfo('Message approved! Review channel status and click Send when ready.')
-      if (selectedCampaign?.campaign?.id) {
-        await loadCampaignDetail(selectedCampaign.campaign.id)
-      }
-    } catch (err) {
-      setError(extractErrorMessage(err))
-    }
-  }
-
-  const handleSend = async (msgId) => {
-    setError('')
-    setInfo('')
-    setSendingId(msgId)
-    try {
-      const { data } = await api.post(`/api/outreach/${msgId}/send`, {})
-      if (draftResult?.message?.id === msgId) {
-        setDraftResult((prev) => ({ ...prev, message: data.message }))
-      }
-      setInfo('Message handed off to provider and recorded as Sent.')
-      if (selectedCampaign?.campaign?.id) {
-        await loadCampaignDetail(selectedCampaign.campaign.id)
-      }
-    } catch (err) {
-      setError(extractErrorMessage(err))
-    } finally {
-      setSendingId('')
-    }
-  }
-
-  const activeChannel = selectedCampaign?.campaign?.channel || 'email'
-  const activeIntegration = integrations.find((i) => i.channel === activeChannel)
-  const isChannelConnected = activeIntegration?.connection_status === 'connected'
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-bold text-slate-900">Campaigns & Outreach Composer</h1>
+      <ConfirmDialog
+        open={Boolean(confirmAction)}
+        title={confirmAction?.title}
+        message={confirmAction?.message}
+        confirmLabel={confirmAction?.confirmLabel}
+        pending={confirming}
+        onConfirm={handleConfirmAction}
+        onCancel={() => setConfirmAction(null)}
+      />
+      <header>
+        <h1 className="text-xl font-bold text-slate-900">Campaigns</h1>
         <p className="text-sm text-slate-600">
-          Generate personalized drafts grounded in verified business facts. Human review and approval are required before any send.
+          Organize businesses, your offer, communication channel, and outreach progress in one place.
         </p>
-      </div>
+      </header>
 
-      {error && <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-sm text-rose-700">{error}</div>}
-      {info && <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-sm text-emerald-800">{info}</div>}
+      {error && <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">{error}</div>}
+      {info && <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">{info}</div>}
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Left: Campaign list + New campaign */}
-        <div className="lg:col-span-4 space-y-4">
-          <form onSubmit={handleCreateCampaign} className="bg-white border border-slate-200 rounded-2xl p-4 space-y-3">
-            <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-1.5">
-              <Plus className="w-4 h-4 text-blue-600" /> Create Campaign
-            </h2>
-            <input
-              type="text"
-              required
-              value={newName}
-              onChange={(e) => setNewName(e.target.value)}
-              placeholder="e.g. Pune Restaurants Web Redesign"
-              className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"
-            />
-            <select
-              value={newChannel}
-              onChange={(e) => setNewChannel(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
-            >
-              <option value="email">Email (Gmail / SMTP)</option>
-              <option value="whatsapp">WhatsApp Business Cloud API</option>
-              <option value="instagram">Instagram Messaging API</option>
-            </select>
-            <textarea
-              rows={2}
-              value={newOffer}
-              onChange={(e) => setNewOffer(e.target.value)}
-              placeholder="Your service offer (e.g. fast mobile-friendly restaurant websites & online table booking)"
-              className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm"
-            />
-            <button type="submit" className="w-full py-2 rounded-xl bg-slate-900 text-white text-sm font-medium hover:bg-slate-800">
-              Create Campaign
-            </button>
-          </form>
-
-          <div className="bg-white border border-slate-200 rounded-2xl p-4 space-y-2">
-            <h2 className="text-sm font-semibold text-slate-900">Your Campaigns</h2>
-            {loading ? (
-              <p className="text-xs text-slate-500">Loading...</p>
-            ) : campaigns.length === 0 ? (
-              <p className="text-xs text-slate-500">No campaigns yet. Create one above.</p>
-            ) : (
-              <ul className="space-y-2">
-                {campaigns.map((c) => (
-                  <li key={c.id}>
-                    <button
-                      onClick={() => loadCampaignDetail(c.id)}
-                      className={`w-full text-left p-3 rounded-xl border transition-colors ${
-                        selectedCampaign?.campaign?.id === c.id
-                          ? 'bg-blue-50 border-blue-200'
-                          : 'border-slate-100 hover:bg-slate-50'
-                      }`}
-                    >
-                      <div className="font-medium text-sm text-slate-900">{c.name}</div>
-                      <div className="text-xs text-slate-500 mt-0.5 capitalize">
-                        {c.channel} · {c.prospect_count} prospects · {c.sent_count} sent
-                      </div>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
+      <form onSubmit={handleCreateCampaign} className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4">
+        <h2 className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
+          <Plus className="h-4 w-4 text-blue-600" /> Create campaign
+        </h2>
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+          <input
+            required
+            value={newName}
+            onChange={(event) => setNewName(event.target.value)}
+            placeholder="Campaign name"
+            className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+          />
+          <select
+            value={newChannel}
+            onChange={(event) => setNewChannel(event.target.value)}
+            className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+          >
+            <option value="email">Email</option>
+            <option value="whatsapp">WhatsApp</option>
+            <option value="instagram">Instagram</option>
+          </select>
+          <input
+            value={newOffer}
+            onChange={(event) => setNewOffer(event.target.value)}
+            placeholder="Service offer (optional)"
+            className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
+          />
         </div>
-
-        {/* Right: Outreach Composer + Messages */}
-        <div className="lg:col-span-8 space-y-6">
-          {!isChannelConnected && (
-            <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-sm text-amber-900 flex items-start gap-2.5">
-              <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
-              <div>
-                <div className="font-semibold">{activeChannel.toUpperCase()} channel is not connected</div>
-                <p className="text-xs mt-0.5">
-                  You can generate, review, and approve drafts now, but sending requires connecting an authorized account in Settings.
-                </p>
-              </div>
+        {prospects.length > 0 && (
+          <fieldset className="space-y-2">
+            <legend className="text-xs font-medium text-slate-700">Add saved businesses</legend>
+            <div className="flex max-h-32 flex-wrap gap-x-4 gap-y-2 overflow-y-auto rounded-xl border border-slate-200 p-3">
+              {prospects.map((prospect) => (
+                <label key={prospect.id} className="flex items-center gap-2 text-xs text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={selectedProspectIds.includes(prospect.id)}
+                    onChange={(event) => {
+                      setSelectedProspectIds((current) => event.target.checked
+                        ? [...current, prospect.id]
+                        : current.filter((id) => id !== prospect.id))}
+                    }
+                  />
+                  {prospect.business?.name || 'Unknown business'}
+                </label>
+              ))}
             </div>
-          )}
+          </fieldset>
+        )}
+        <button type="submit" className="rounded-xl bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800">
+          Create campaign
+        </button>
+      </form>
 
-          {/* Composer Card */}
-          <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
-            <h2 className="text-base font-semibold text-slate-900">Outreach Composer (Human Approval Required)</h2>
-            <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
-              <select
-                value={composeProspectId}
-                onChange={(e) => setComposeProspectId(e.target.value)}
-                className="sm:col-span-6 px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
-              >
-                <option value="">Select a saved prospect...</option>
-                {prospects.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.business?.name} ({p.business?.email || 'no email'})
-                  </option>
-                ))}
-              </select>
-
-              <select
-                value={composeTone}
-                onChange={(e) => setComposeTone(e.target.value)}
-                className="sm:col-span-3 px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
-              >
-                <option value="professional">Professional</option>
-                <option value="friendly">Friendly</option>
-                <option value="concise">Concise</option>
-              </select>
-
+      <section className="space-y-3">
+        <h2 className="text-base font-semibold text-slate-900">Your campaigns</h2>
+        {loading ? (
+          <p className="text-sm text-slate-500">Loading campaigns...</p>
+        ) : campaigns.length === 0 ? (
+          <p className="rounded-2xl border border-slate-200 bg-white p-5 text-sm text-slate-500">No campaigns yet. Create one above.</p>
+        ) : (
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
+            {campaigns.map((campaign) => (
               <button
                 type="button"
-                onClick={handleGenerateDraft}
-                disabled={drafting}
-                className="sm:col-span-3 px-4 py-2 rounded-xl bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 inline-flex items-center justify-center gap-1.5"
+                key={campaign.id}
+                onClick={async () => {
+                  setError('')
+                  try {
+                    await loadCampaignDetail(campaign.id)
+                  } catch (err) {
+                    setError(extractErrorMessage(err))
+                  }
+                }}
+                className={`w-full rounded-xl border p-4 text-left transition-colors ${
+                  selectedCampaign?.campaign.id === campaign.id
+                    ? 'border-blue-300 bg-blue-50'
+                    : 'border-slate-200 bg-white hover:bg-slate-50'
+                }`}
               >
-                {drafting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-                Draft Message
+                <div className="font-medium text-sm text-slate-900">{campaign.name}</div>
+                <div className="mt-1 text-xs capitalize text-slate-500">
+                  {campaign.channel} · {campaign.prospect_count} businesses
+                </div>
+                <div className="mt-2 text-xs text-slate-600">
+                  {campaign.sent_count} sent · {campaign.reply_count} replies · {campaign.awaiting_approval_count} to approve
+                </div>
               </button>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {selectedCampaign && (
+        <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="text-lg font-semibold text-slate-900">{selectedCampaign.campaign.name}</h2>
+              <p className="mt-1 text-xs capitalize text-slate-500">
+                {selectedCampaign.campaign.channel} · {selectedCampaign.campaign.offer_summary || 'No service offer set'}
+              </p>
             </div>
-
-            {draftResult && (
-              <div className="pt-4 border-t border-slate-100 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-xs">
-                    <span className="font-medium text-slate-700">Status:</span>
-                    <MessageStatusBadge status={draftResult.message.status} />
-                    <span className="text-slate-500">· Target: {draftResult.eligibility?.target_contact || 'Unavailable'}</span>
-                  </div>
-                  {!draftResult.eligibility?.eligible && (
-                    <span className="text-xs text-rose-700 font-medium">
-                      Blocked: {draftResult.eligibility?.reasons?.join(' ')}
-                    </span>
-                  )}
-                </div>
-
-                {activeChannel === 'email' && (
-                  <input
-                    type="text"
-                    value={editSubject}
-                    onChange={(e) => setEditSubject(e.target.value)}
-                    placeholder="Email subject"
-                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm font-medium"
-                  />
-                )}
-
-                <textarea
-                  rows={7}
-                  value={editContent}
-                  onChange={(e) => setEditContent(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm leading-relaxed"
-                />
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    onClick={() => handleSaveAndApprove(draftResult.message.id)}
-                    className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-sm font-medium hover:bg-emerald-700 inline-flex items-center gap-1.5"
-                  >
-                    <CheckCircle2 className="w-4 h-4" />
-                    Approve Draft
-                  </button>
-                  <button
-                    onClick={() => handleSend(draftResult.message.id)}
-                    disabled={draftResult.message.status !== 'approved' || sendingId === draftResult.message.id}
-                    className="px-4 py-2 rounded-xl bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 disabled:opacity-40 inline-flex items-center gap-1.5"
-                  >
-                    <Send className="w-4 h-4" />
-                    {sendingId === draftResult.message.id ? 'Sending...' : 'Send Approved Message'}
-                  </button>
-                </div>
-              </div>
-            )}
+            <button
+              type="button"
+              onClick={handleDeleteCampaign}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 px-3 py-2 text-xs font-medium text-rose-700 hover:bg-rose-50"
+            >
+              <Trash2 className="h-3.5 w-3.5" /> Delete campaign
+            </button>
           </div>
 
-          {/* Campaign Messages Queue */}
-          {selectedCampaign && (
-            <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-3">
-              <h3 className="text-base font-semibold text-slate-900">
-                {selectedCampaign.campaign.name} — Messages ({selectedCampaign.messages.length})
-              </h3>
-              {selectedCampaign.messages.length === 0 ? (
-                <p className="text-sm text-slate-500">No messages drafted in this campaign yet.</p>
-              ) : (
-                <div className="space-y-3">
-                  {selectedCampaign.messages.map((m) => (
-                    <div key={m.id} className="p-4 rounded-xl border border-slate-200 space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="text-xs font-medium text-slate-700">
-                          {m.channel.toUpperCase()} · {m.subject || '(No subject)'}
-                        </div>
-                        <MessageStatusBadge status={m.status} />
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+            {[
+              ['Businesses', selectedCampaign.prospects.length],
+              ['Eligible', selectedCampaign.prospects.filter((member) => member.eligible).length],
+              ['Sent', selectedCampaign.messages.filter((message) => message.direction === 'outbound' && ['sent', 'delivered'].includes(message.status)).length],
+              ['Replies', selectedCampaign.messages.filter((message) => message.direction === 'inbound').length],
+              ['Awaiting approval', selectedCampaign.messages.filter((message) => message.direction === 'outbound' && ['draft', 'awaiting_approval'].includes(message.status)).length],
+            ].map(([label, count]) => (
+              <div key={label} className="rounded-xl bg-slate-50 p-3">
+                <div className="text-lg font-semibold text-slate-900">{count}</div>
+                <div className="text-xs text-slate-500">{label}</div>
+              </div>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            <select
+              value={addProspectId}
+              onChange={(event) => setAddProspectId(event.target.value)}
+              className="min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
+            >
+              <option value="">Add a saved business...</option>
+              {prospects
+                .filter((prospect) => !selectedCampaign.prospects.some((member) => member.id === prospect.id))
+                .map((prospect) => <option key={prospect.id} value={prospect.id}>{prospect.business?.name || 'Unknown business'}</option>)}
+            </select>
+            <button
+              type="button"
+              onClick={handleAddBusiness}
+              disabled={!addProspectId}
+              className="rounded-xl bg-slate-900 px-3 py-2 text-sm font-medium text-white disabled:opacity-40"
+            >
+              Add business
+            </button>
+          </div>
+
+          {selectedCampaign.prospects.length === 0 ? (
+            <p className="text-sm text-slate-500">No businesses are in this campaign. Add a saved business above.</p>
+          ) : (
+            <div className="space-y-2">
+              <h3 className="text-sm font-semibold text-slate-800">Businesses in this campaign</h3>
+              {selectedCampaign.prospects.map((member) => {
+                const latestMessage = selectedCampaign.messages.find((message) => message.prospect_id === member.id)
+                return (
+                  <div key={member.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-100 p-3">
+                    <div className="min-w-0">
+                      <div className="text-sm font-medium text-slate-800">{member.business?.name || 'Unknown business'}</div>
+                      <div className="text-xs text-slate-500">
+                        {member.eligible
+                          ? `Eligible · ${member.target_contact || 'contact available'}`
+                          : member.eligibility_reasons?.join(' ') || 'Not eligible for this channel'}
                       </div>
-                      <p className="text-xs text-slate-600 whitespace-pre-line">{m.content}</p>
-                      {m.error_reason && <div className="text-xs text-rose-600">Error: {m.error_reason}</div>}
-                      {m.direction === 'outbound' && m.status !== 'sent' && m.status !== 'delivered' && (
-                        <div className="flex items-center gap-2 pt-1">
-                          {m.status !== 'approved' && (
-                            <button
-                              onClick={() => handleSaveAndApprove(m.id)}
-                              className="px-3 py-1 rounded-lg bg-emerald-600 text-white text-xs font-medium"
-                            >
-                              Approve
-                            </button>
-                          )}
-                          <button
-                            onClick={() => handleSend(m.id)}
-                            disabled={m.status !== 'approved'}
-                            className="px-3 py-1 rounded-lg bg-blue-600 text-white text-xs font-medium disabled:opacity-40"
-                          >
-                            Send
-                          </button>
-                        </div>
-                      )}
                     </div>
-                  ))}
-                </div>
-              )}
+                    <div className="flex items-center gap-2">
+                      {latestMessage && <MessageStatusBadge status={latestMessage.status} />}
+                      <Link
+                        to={`/composer?campaignId=${selectedCampaign.campaign.id}&composeProspect=${member.id}`}
+                        className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
+                      >
+                        Compose
+                      </Link>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveBusiness(member)}
+                        aria-label={`Remove ${member.business?.name || 'business'} from campaign`}
+                        title="Remove from campaign"
+                        className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
+                  </div>
+                )
+              })}
             </div>
           )}
-        </div>
-      </div>
+        </section>
+      )}
     </div>
   )
 }

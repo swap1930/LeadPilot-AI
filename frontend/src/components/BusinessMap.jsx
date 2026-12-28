@@ -23,7 +23,21 @@ function Recenter({ center }) {
   return null
 }
 
-export default function BusinessMap({ center, businesses = [], height = '360px' }) {
+function ResizeMap() {
+  const map = useMap()
+
+  useEffect(() => {
+    const container = map.getContainer()
+    const observer = new ResizeObserver(() => map.invalidateSize({ pan: false }))
+    observer.observe(container)
+    map.invalidateSize({ pan: false })
+    return () => observer.disconnect()
+  }, [map])
+
+  return null
+}
+
+export default function BusinessMap({ center, businesses = [], height = '360px', fill = false }) {
   const validPins = businesses.filter((b) => b.geo?.lat != null && b.geo?.lon != null)
   const mapCenter =
     center?.lat && center?.lon
@@ -33,12 +47,16 @@ export default function BusinessMap({ center, businesses = [], height = '360px' 
       : [18.5204, 73.8567]
 
   return (
-    <div className="rounded-xl overflow-hidden border border-slate-200 bg-white" style={{ height }}>
+    <div
+      className={`rounded-xl overflow-hidden border border-slate-200 bg-white ${fill ? 'min-h-0 flex-1' : ''}`}
+      style={fill ? undefined : { height }}
+    >
       <MapContainer center={mapCenter} zoom={13} className="w-full h-full">
         <TileLayer
           attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
           url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
         />
+        <ResizeMap />
         <Recenter center={center} />
         {validPins.map((biz) => (
           <Marker key={biz.id} position={[biz.geo.lat, biz.geo.lon]}>

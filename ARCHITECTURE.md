@@ -43,6 +43,8 @@ FastAPI Backend (backend/app/)
    - Outbound send checks both `suppression_list` and existing non-failed outbound `messages` for `(user_id, prospect_id, campaign_id, channel)` plus an `idempotency_key`.
 5. **No Fake Channel Metrics**:
    - Analytics (`GET /api/analytics/overview`) aggregates strictly from stored `businesses`, `prospects`, `messages`, and `activities` records. Unreliable metrics (such as email open/read rates when uninstrumented) are not fabricated.
+6. **Campaign Membership & History**:
+   - Removing a business from a campaign only removes its membership; deleting a campaign removes its memberships. Saved prospects remain intact, and related messages/activity history is retained but detached from the campaign.
 
 ---
 

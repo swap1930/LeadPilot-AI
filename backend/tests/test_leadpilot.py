@@ -59,11 +59,26 @@ def test_auth_and_user_isolation(client: TestClient):
 
     c_resp = client.post(
         "/api/campaigns",
-        json={"name": "Pune Restaurants", "channel": "email", "prospect_ids": [prospect_id]},
+        json={
+            "name": "Pune Restaurants",
+            "channel": "email",
+            "offer_summary": "Mobile-friendly restaurant websites",
+            "prospect_ids": [prospect_id, prospect_id],
+        },
         headers=headers_a,
     )
     assert c_resp.status_code == 201
     campaign_id = c_resp.json()["campaign"]["id"]
+
+    campaign_detail = client.get(f"/api/campaigns/{campaign_id}", headers=headers_a).json()
+    assert campaign_detail["campaign"]["offer_summary"] == "Mobile-friendly restaurant websites"
+    assert [prospect["id"] for prospect in campaign_detail["prospects"]] == [prospect_id]
+    assert campaign_detail["messages"] == []
+
+    campaign_list = client.get("/api/campaigns", headers=headers_a).json()["campaigns"]
+    assert campaign_list[0]["prospect_count"] == 1
+    assert campaign_list[0]["sent_count"] == 0
+    assert campaign_list[0]["reply_count"] == 0
 
     # Bob cannot see or access Alice's prospect or campaign
     bob_prospects = client.get("/api/prospects", headers=headers_b)
@@ -72,6 +87,95 @@ def test_auth_and_user_isolation(client: TestClient):
 
     assert client.get(f"/api/prospects/{prospect_id}", headers=headers_b).status_code == 404
     assert client.get(f"/api/campaigns/{campaign_id}", headers=headers_b).status_code == 404
+
+
+def test_campaign_member_removal_and_campaign_deletion_preserve_outreach_history(client: TestClient):
+    headers = _signup_and_headers(client, "campaign-owner@example.com", "Campaign Owner")
+    db = get_db()
+    db.businesses.insert_one(
+        {
+            "_id": "biz_campaign_cleanup",
+            "name": "Campaign Cleanup Cafe",
+            "category": "Cafe",
+            "address": "Pune",
+            "location": {"city": "Pune"},
+            "website_status": "not_checked",
+            "email": "owner@cleanup.example",
+        }
+    )
+    prospect_id = client.post(
+        "/api/prospects",
+        json={"business_id": "biz_campaign_cleanup"},
+        headers=headers,
+    ).json()["prospect"]["id"]
+    campaign_id = client.post(
+        "/api/campaigns",
+        json={"name": "Cleanup campaign", "prospect_ids": [prospect_id]},
+        headers=headers,
+    ).json()["campaign"]["id"]
+
+    remove_response = client.delete(
+        f"/api/campaigns/{campaign_id}/prospects/{prospect_id}",
+        headers=headers,
+    )
+    assert remove_response.status_code == 200
+    assert client.get(f"/api/campaigns/{campaign_id}", headers=headers).json()["prospects"] == []
+    assert client.get(f"/api/prospects/{prospect_id}", headers=headers).status_code == 200
+    assert client.post(
+        "/api/outreach/draft",
+        json={"campaign_id": campaign_id, "prospect_id": prospect_id, "channel": "email", "use_ai": False},
+        headers=headers,
+    ).status_code == 400
+
+    client.post(
+        f"/api/campaigns/{campaign_id}/prospects",
+        json={"prospect_ids": [prospect_id]},
+        headers=headers,
+    )
+    db.messages.insert_one(
+        {
+            "_id": "msg_campaign_cleanup",
+            "user_id": db.users.find_one({"email": "campaign-owner@example.com"})["_id"],
+            "campaign_id": campaign_id,
+            "prospect_id": prospect_id,
+            "direction": "outbound",
+            "status": "sent",
+        }
+    )
+
+    delete_response = client.delete(f"/api/campaigns/{campaign_id}", headers=headers)
+    assert delete_response.status_code == 200
+    assert client.get(f"/api/campaigns/{campaign_id}", headers=headers).status_code == 404
+    assert client.get(f"/api/prospects/{prospect_id}", headers=headers).status_code == 200
+    assert db.messages.find_one({"_id": "msg_campaign_cleanup"})["campaign_id"] is None
+
+
+def test_delete_search_history_is_user_scoped(client: TestClient):
+    headers_a = _signup_and_headers(client, "search-owner@example.com", "Search Owner")
+    headers_b = _signup_and_headers(client, "other-search-user@example.com", "Other User")
+    db = get_db()
+    user_a = db.users.find_one({"email": "search-owner@example.com"})
+    db.saved_searches.insert_one(
+        {
+            "_id": "search_history_delete_test",
+            "user_id": user_a["_id"],
+            "business_type": "Restaurants",
+            "location": "Pune",
+            "result_business_ids": [],
+            "result_count": 0,
+            "is_saved": True,
+            "created_at": utc_now(),
+        }
+    )
+
+    denied = client.delete("/api/searches/search_history_delete_test", headers=headers_b)
+    assert denied.status_code == 404
+    assert db.saved_searches.find_one({"_id": "search_history_delete_test"}) is not None
+
+    deleted = client.delete("/api/searches/search_history_delete_test", headers=headers_a)
+    assert deleted.status_code == 200
+    assert deleted.json()["status"] == "deleted"
+    assert db.saved_searches.find_one({"_id": "search_history_delete_test"}) is None
 
 
 def test_business_search_normalization_dedup_and_honest_website_status(client: TestClient):
@@ -213,6 +317,7 @@ def test_outreach_approval_gate_suppression_duplicate_and_webhook(client: TestCl
     msg_id = draft_resp.json()["message"]["id"]
     assert draft_resp.json()["message"]["status"] == "awaiting_approval"
     assert "Bistro Nine" in draft_resp.json()["message"]["content"]
+    assert client.get("/api/campaigns", headers=headers).json()["campaigns"][0]["awaiting_approval_count"] == 1
 
     # Attempting to send before approval MUST fail
     unapproved_send = client.post(f"/api/outreach/{msg_id}/send", json={}, headers=headers)
@@ -295,9 +400,20 @@ def test_outreach_approval_gate_suppression_duplicate_and_webhook(client: TestCl
     )
     assert reply_resp.status_code == 201
     assert reply_resp.json()["message"]["classification"] == "unsubscribed"
+    campaign_summary = client.get("/api/campaigns", headers=headers).json()["campaigns"][0]
+    assert campaign_summary["sent_count"] == 1
+    assert campaign_summary["reply_count"] == 1
+    assert campaign_summary["awaiting_approval_count"] == 0
     pros_after = client.get(f"/api/prospects/{pros_id}", headers=headers).json()["prospect"]
     assert pros_after["excluded"] is True
     assert pros_after["channel_eligibility"]["email"]["eligible"] is False
+
+    reply_id = reply_resp.json()["message"]["id"]
+    delete_resp = client.delete(f"/api/messages/{reply_id}", headers=headers)
+    assert delete_resp.status_code == 200
+    assert delete_resp.json()["status"] == "deleted"
+    inbox_ids = [m["id"] for m in client.get("/api/inbox", headers=headers).json()["messages"]]
+    assert reply_id not in inbox_ids
 
 
 def test_follow_up_waiting_period(client: TestClient):

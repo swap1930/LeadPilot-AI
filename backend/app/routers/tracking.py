@@ -84,6 +84,21 @@ def record_manual_or_synced_reply(
     return {"message": {**msg, "id": msg["_id"]}}
 
 
+@router.delete("/api/messages/{message_id}")
+def delete_message(
+    message_id: str,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, str]:
+    db = get_db()
+    message = db.messages.find_one({"_id": message_id, "user_id": current_user["_id"]})
+    if not message:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found")
+
+    db.messages.delete_one({"_id": message_id, "user_id": current_user["_id"]})
+    save_local_snapshot()
+    return {"status": "deleted", "message_id": message_id}
+
+
 @router.patch("/api/messages/{message_id}/classification")
 def update_message_classification(
     message_id: str,
