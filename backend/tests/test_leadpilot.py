@@ -476,7 +476,8 @@ def test_outreach_approval_gate_suppression_duplicate_and_webhook(client: TestCl
     inbox_ids = [m["id"] for m in client.get("/api/inbox", headers=headers).json()["messages"]]
     assert reply_id not in inbox_ids
     assert msg_id in inbox_ids
-    delete_chat_resp = client.delete(
+    delete_chat_resp = client.request(
+        "DELETE",
         "/api/inbox/conversations",
         json={"prospect_id": pros_id, "channel": "email"},
         headers=headers,
