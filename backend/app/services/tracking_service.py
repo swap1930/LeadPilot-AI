@@ -155,6 +155,8 @@ def compute_follow_ups_due(db: Any, user_id: str) -> list[dict[str, Any]]:
             outbound_sent,
             key=lambda message: ensure_utc(message.get("sent_at") or message.get("created_at")),
         )
+        if prospect.get("follow_up_cancelled_for_message_id") == last_outbound["_id"]:
+            continue
         sent_at_value = last_outbound.get("sent_at") or last_outbound.get("created_at")
         if not sent_at_value:
             continue
@@ -196,6 +198,7 @@ def compute_follow_ups_due(db: Any, user_id: str) -> list[dict[str, Any]]:
                 "target_contact": get_prospect_target_contact(
                     db, biz or {}, last_outbound.get("channel", "email")
                 ),
+                "last_sent_message_id": last_outbound["_id"],
                 "last_sent_message": {
                     "subject": last_outbound.get("subject"),
                     "content": last_outbound.get("content", ""),

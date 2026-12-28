@@ -25,7 +25,9 @@ export default function InboxPage() {
   const [error, setError] = useState('')
   const [expandedId, setExpandedId] = useState(null)
   const [messageToDelete, setMessageToDelete] = useState(null)
+  const [conversationToDelete, setConversationToDelete] = useState(null)
   const [deleting, setDeleting] = useState(false)
+  const [deletingConversation, setDeletingConversation] = useState(false)
   const [notice, setNotice] = useState('')
 
   const load = async () => {
@@ -71,6 +73,30 @@ export default function InboxPage() {
     }
   }
 
+  const handleDeleteConversation = async () => {
+    if (!conversationToDelete || deletingConversation) return
+    setError('')
+    setDeletingConversation(true)
+    try {
+      await api.delete('/api/inbox/conversations', {
+        data: {
+          prospect_id: conversationToDelete.prospect_id,
+          channel: conversationToDelete.channel,
+          thread_id: conversationToDelete.thread_id || null,
+        },
+      })
+      if (expandedId === conversationToDelete.id) setExpandedId(null)
+      await load()
+      setNotice(`Chat with ${conversationToDelete.business_name} deleted from Inbox.`)
+      setTimeout(() => setNotice(''), 3000)
+      setConversationToDelete(null)
+    } catch (err) {
+      setError(extractErrorMessage(err))
+    } finally {
+      setDeletingConversation(false)
+    }
+  }
+
   const grouped = messages.reduce((groups, message) => {
     const key = `${message.prospect_id}:${message.channel}:${message.thread_id || 'conversation'}`
     if (!groups[key]) groups[key] = []
@@ -81,6 +107,10 @@ export default function InboxPage() {
     .map(([id, items]) => ({
       id,
       messages: items.sort((a, b) => getTimestamp(a.created_at) - getTimestamp(b.created_at)),
+      prospect_id: items[0].prospect_id,
+      channel: items[0].channel,
+      thread_id: items[0].thread_id || null,
+      business_name: items[items.length - 1].business_name,
     }))
     .filter((conversation) => conversation.messages.some((message) => (message.business_name || '').toLowerCase().includes(search.trim().toLowerCase())))
     .filter((conversation) => filterClass === 'all' || conversation.messages.some((message) => message.classification === filterClass))
@@ -96,6 +126,17 @@ export default function InboxPage() {
         pending={deleting}
         onConfirm={handleDelete}
         onCancel={() => setMessageToDelete(null)}
+      />
+      <ConfirmDialog
+        open={Boolean(conversationToDelete)}
+        title="Delete entire chat?"
+        message={conversationToDelete
+          ? `This permanently deletes all ${conversationToDelete.channel} messages in the chat with ${conversationToDelete.business_name}. This cannot be undone.`
+          : ''}
+        confirmLabel="Delete chat"
+        pending={deletingConversation}
+        onConfirm={handleDeleteConversation}
+        onCancel={() => setConversationToDelete(null)}
       />
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -170,6 +211,16 @@ export default function InboxPage() {
                       <MessageSquare className="h-4 w-4" />
                       {expanded ? 'Hide chat' : 'View chat'}
                       <ChevronDown className={`h-4 w-4 transition-transform ${expanded ? 'rotate-180' : ''}`} />
+                    </button>
+                    <button
+                      type="button"
+                      title={`Delete entire chat with ${latest.business_name}`}
+                      aria-label={`Delete entire chat with ${latest.business_name}`}
+                      onClick={() => setConversationToDelete(conversation)}
+                      className="inline-flex items-center gap-2 rounded-lg border border-rose-200 px-3 py-2 text-xs font-medium text-rose-700 hover:bg-rose-50"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                      <span className="hidden sm:inline">Delete chat</span>
                     </button>
                   </div>
                 </div>

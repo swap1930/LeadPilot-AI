@@ -463,6 +463,16 @@ def test_outreach_approval_gate_suppression_duplicate_and_webhook(client: TestCl
     inbox_ids = [m["id"] for m in client.get("/api/inbox", headers=headers).json()["messages"]]
     assert reply_id not in inbox_ids
     assert msg_id in inbox_ids
+    delete_chat_resp = client.delete(
+        "/api/inbox/conversations",
+        json={"prospect_id": pros_id, "channel": "email"},
+        headers=headers,
+    )
+    assert delete_chat_resp.status_code == 200
+    assert delete_chat_resp.json()["deleted_count"] == 1
+    inbox_ids = [m["id"] for m in client.get("/api/inbox", headers=headers).json()["messages"]]
+    assert msg_id not in inbox_ids
+    assert msg2_id not in inbox_ids
 
 
 def test_manual_send_confirmation_records_approved_outreach(client: TestClient):
@@ -723,6 +733,74 @@ def test_follow_up_waiting_period(client: TestClient):
     assert sent_item["follow_up_count"] == 1
     assert sent_item["last_sent_message"]["content"] == "Just checking whether you saw my previous note."
     assert sent_item["channel"] == "email"
+
+    pending_draft_id = "msg_followup_cancel_draft"
+    db.messages.insert_one(
+        {
+            "_id": pending_draft_id,
+            "user_id": user["_id"],
+            "campaign_id": campaign_id,
+            "prospect_id": pros_id,
+            "channel": "email",
+            "direction": "outbound",
+            "content": "A draft that the user decides not to send.",
+            "status": "awaiting_approval",
+            "is_follow_up": True,
+            "created_at": utc_now(),
+        }
+    )
+    cancelled_draft = client.delete(
+        f"/api/follow-ups/drafts/{pending_draft_id}",
+        headers=headers,
+    )
+    assert cancelled_draft.status_code == 200
+    assert cancelled_draft.json()["status"] == "cancelled"
+    assert client.delete(f"/api/follow-ups/drafts/{follow_up_id}", headers=headers).status_code == 404
+    assert all(
+        draft["id"] != pending_draft_id
+        for draft in client.get("/api/follow-ups", headers=headers).json()["pending_drafts"]
+    )
+
+    assert any(
+        item["prospect_id"] == pros_id
+        for item in client.get("/api/follow-ups", headers=headers).json()["due_follow_ups"]
+    )
+    restart_before_cancel = utc_now() + timedelta(seconds=1)
+    db.messages.insert_one(
+        {
+            "_id": "msg_followup_before_waiting_cancel",
+            "user_id": user["_id"],
+            "prospect_id": pros_id,
+            "channel": "email",
+            "direction": "outbound",
+            "content": "Another outreach message before cancelling.",
+            "status": "sent",
+            "sent_at": restart_before_cancel,
+            "created_at": restart_before_cancel,
+        }
+    )
+    cancelled_waiting = client.post(f"/api/follow-ups/{pros_id}/cancel", headers=headers)
+    assert cancelled_waiting.status_code == 200
+    assert all(
+        item["prospect_id"] != pros_id
+        for item in client.get("/api/follow-ups", headers=headers).json()["due_follow_ups"]
+    )
+    restarted_time = utc_now() + timedelta(seconds=1)
+    db.messages.insert_one(
+        {
+            "_id": "msg_followup_after_cancel",
+            "user_id": user["_id"],
+            "prospect_id": pros_id,
+            "channel": "email",
+            "direction": "outbound",
+            "content": "A new message starts a new follow-up cycle.",
+            "status": "sent",
+            "sent_at": restarted_time,
+            "created_at": restarted_time,
+        }
+    )
+    restarted_queue = client.get("/api/follow-ups", headers=headers).json()["due_follow_ups"]
+    assert any(item["prospect_id"] == pros_id for item in restarted_queue)
 
 
 def test_profile_and_smtp_settings_are_saved_privately(client: TestClient):

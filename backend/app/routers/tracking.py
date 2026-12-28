@@ -8,6 +8,7 @@ from app.db import get_db, save_local_snapshot
 from app.schemas import (
     FollowUpActionRequest,
     FollowUpDraftRequest,
+    InboxConversationDeleteRequest,
     InboundReplyRecordRequest,
     MessageClassificationRequest,
 )
@@ -114,6 +115,48 @@ def delete_message(
     db.messages.delete_one({"_id": message_id, "user_id": current_user["_id"]})
     save_local_snapshot()
     return {"status": "deleted", "message_id": message_id}
+
+
+@router.delete("/api/inbox/conversations")
+def delete_inbox_conversation(
+    payload: InboxConversationDeleteRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    db = get_db()
+    query: dict[str, Any] = {
+        "user_id": current_user["_id"],
+        "prospect_id": payload.prospect_id,
+        "channel": payload.channel,
+        "$and": [
+            {
+                "$or": [
+                    {"direction": "inbound"},
+                    {"direction": "outbound", "status": {"$in": ["sent", "delivered"]}},
+                ]
+            },
+            (
+                {"thread_id": payload.thread_id}
+                if payload.thread_id
+                else {
+                    "$or": [
+                        {"thread_id": None},
+                        {"thread_id": ""},
+                    ]
+                }
+            ),
+        ],
+    }
+    result = db.messages.delete_many(query)
+    if result.deleted_count == 0:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found")
+
+    save_local_snapshot()
+    return {
+        "status": "deleted",
+        "prospect_id": payload.prospect_id,
+        "channel": payload.channel,
+        "deleted_count": result.deleted_count,
+    }
 
 
 @router.patch("/api/messages/{message_id}/classification")
@@ -289,6 +332,83 @@ def approve_follow_up(
     save_local_snapshot()
     updated = db.messages.find_one({"_id": follow_up_id})
     return {"follow_up": {**updated, "id": updated["_id"]}}
+
+
+@router.delete("/api/follow-ups/drafts/{follow_up_id}")
+def cancel_follow_up_draft(
+    follow_up_id: str,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, str]:
+    db = get_db()
+    result = db.messages.delete_one(
+        {
+            "_id": follow_up_id,
+            "user_id": current_user["_id"],
+            "is_follow_up": True,
+            "status": {"$in": ["draft", "awaiting_approval", "approved"]},
+        }
+    )
+    if result.deleted_count == 0:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Pending follow-up draft not found",
+        )
+    save_local_snapshot()
+    return {"status": "cancelled", "follow_up_id": follow_up_id}
+
+
+@router.post("/api/follow-ups/{prospect_id}/cancel")
+def cancel_waiting_follow_up(
+    prospect_id: str,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, str]:
+    db = get_db()
+    user_id = current_user["_id"]
+    prospect = db.prospects.find_one({"_id": prospect_id, "user_id": user_id})
+    if not prospect:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Prospect not found")
+
+    due_item = next(
+        (item for item in compute_follow_ups_due(db, user_id) if item["prospect_id"] == prospect_id),
+        None,
+    )
+    if not due_item or due_item["is_exhausted"]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This prospect has no active waiting follow-up to cancel.",
+        )
+    if due_item["pending_draft_id"]:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cancel the pending follow-up draft first.",
+        )
+
+    latest_outbound = db.messages.find_one(
+        {
+            "_id": due_item["last_sent_message_id"],
+            "user_id": user_id,
+            "prospect_id": prospect_id,
+            "direction": "outbound",
+            "status": {"$in": ["sent", "delivered"]},
+        }
+    )
+    if not latest_outbound:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Latest sent message not found",
+        )
+
+    db.prospects.update_one(
+        {"_id": prospect_id, "user_id": user_id},
+        {
+            "$set": {
+                "follow_up_cancelled_for_message_id": latest_outbound["_id"],
+                "updated_at": utc_now(),
+            }
+        },
+    )
+    save_local_snapshot()
+    return {"prospect_id": prospect_id, "status": "cancelled"}
 
 
 @router.post("/api/follow-ups/{prospect_id}/snooze")

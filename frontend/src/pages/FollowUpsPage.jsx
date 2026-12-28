@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Clock, CheckCircle2, Send, X } from 'lucide-react'
+import { Clock, CheckCircle2, ChevronDown, Send, X } from 'lucide-react'
 import { api, extractErrorMessage } from '../api/client'
 import { MessageStatusBadge } from '../components/StatusBadge'
 import { openManualOutreach } from '../utils/manualOutreach'
@@ -12,6 +12,10 @@ export default function FollowUpsPage() {
   const [error, setError] = useState('')
   const [info, setInfo] = useState('')
   const [openedDraftIds, setOpenedDraftIds] = useState([])
+  const [expandedWaitingIds, setExpandedWaitingIds] = useState([])
+  const [expandedDraftIds, setExpandedDraftIds] = useState([])
+  const [cancellingWaitingId, setCancellingWaitingId] = useState(null)
+  const [cancellingDraftId, setCancellingDraftId] = useState(null)
   const [draftToSend, setDraftToSend] = useState(null)
   const [sendingEmail, setSendingEmail] = useState(false)
   const [now, setNow] = useState(Date.now())
@@ -49,11 +53,16 @@ export default function FollowUpsPage() {
     if (new Date(item.due_at).getTime() > Date.now() || item.pending_draft_id) return
     setError('')
     try {
-      await api.post('/api/follow-ups/draft', {
+      const { data } = await api.post('/api/follow-ups/draft', {
         prospect_id: item.prospect_id,
         campaign_id: item.campaign_id,
         channel: item.channel,
       })
+      if (data.follow_up?.id) {
+        setExpandedDraftIds((current) => current.includes(data.follow_up.id)
+          ? current
+          : [...current, data.follow_up.id])
+      }
       setInfo(`Follow-up draft created for ${item.business_name}. Please review and approve below.`)
       await load()
     } catch (err) {
@@ -67,6 +76,38 @@ export default function FollowUpsPage() {
       await load()
     } catch (err) {
       setError(extractErrorMessage(err))
+    }
+  }
+
+  const handleCancelWaitingFollowUp = async (item) => {
+    setError('')
+    setCancellingWaitingId(item.prospect_id)
+    try {
+      await api.post(`/api/follow-ups/${item.prospect_id}/cancel`)
+      setInfo(`Follow-up cancelled for ${item.business_name}. It can resume after another message is sent.`)
+      setExpandedWaitingIds((current) => current.filter((id) => id !== item.prospect_id))
+      await load()
+    } catch (err) {
+      setError(extractErrorMessage(err))
+    } finally {
+      setCancellingWaitingId(null)
+    }
+  }
+
+  const handleCancelDraft = async (draft) => {
+    setError('')
+    setCancellingDraftId(draft.id)
+    try {
+      await api.delete(`/api/follow-ups/drafts/${draft.id}`)
+      setInfo(`Draft for ${draft.business_name} cancelled. The awaiting-reply follow-up remains active.`)
+      setExpandedDraftIds((current) => current.filter((id) => id !== draft.id))
+      setOpenedDraftIds((current) => current.filter((id) => id !== draft.id))
+      if (draftToSend?.id === draft.id) setDraftToSend(null)
+      await load()
+    } catch (err) {
+      setError(extractErrorMessage(err))
+    } finally {
+      setCancellingDraftId(null)
     }
   }
 
@@ -144,6 +185,19 @@ export default function FollowUpsPage() {
     }
   }
 
+  const toggleExpanded = (id, setter) => {
+    setter((current) => current.includes(id)
+      ? current.filter((entry) => entry !== id)
+      : [...current, id])
+  }
+
+  const orderedDue = [...due].sort(
+    (a, b) => new Date(a.due_at).getTime() - new Date(b.due_at).getTime(),
+  )
+  const orderedDrafts = [...drafts].sort(
+    (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime(),
+  )
+
   return (
     <div className="space-y-6">
       {draftToSend && (
@@ -211,64 +265,96 @@ export default function FollowUpsPage() {
           <p className="text-sm text-slate-500">No sent messages are currently waiting for a reply.</p>
         ) : (
           <div className="space-y-3">
-          {due.map((item) => {
+          {orderedDue.map((item) => {
             const hasPendingDraft = Boolean(item.pending_draft_id)
             const isDue = item.is_due || new Date(item.due_at).getTime() <= now
             const secondsRemaining = Math.max(0, Math.ceil((new Date(item.due_at).getTime() - now) / 1000))
+            const expanded = expandedWaitingIds.includes(item.prospect_id)
             return (
-              <article key={item.prospect_id} className="space-y-3 rounded-xl border border-slate-200 p-4">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-semibold text-sm text-slate-900">{item.business_name}</span>
-                      <span className="rounded-full bg-sky-100 px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wide text-sky-800">
-                        {item.channel}
-                      </span>
-                    </div>
-                    <div className="mt-1 text-xs text-slate-500">
-                      No reply recorded · Last sent {new Date(item.last_sent_at).toLocaleString()} · Wait window: {item.wait_minutes} minute (temporary)
-                    </div>
-                    <div className="mt-1 text-xs text-slate-500">
-                      {isDue
-                        ? 'A follow-up can be prepared now.'
-                        : `Follow-up available in ${Math.floor(secondsRemaining / 60)}:${String(secondsRemaining % 60).padStart(2, '0')}.`}
-                      {item.channel === 'email' ? ' Email read status is not available.' : ''}
+              <article key={item.prospect_id} className="rounded-xl border border-slate-200">
+                <button
+                  type="button"
+                  aria-expanded={expanded}
+                  aria-controls={`waiting-message-${item.prospect_id}`}
+                  onClick={() => toggleExpanded(item.prospect_id, setExpandedWaitingIds)}
+                  className="flex w-full flex-wrap items-center justify-between gap-3 rounded-xl p-4 text-left hover:bg-slate-50"
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-3">
+                    <ChevronDown className={`h-4 w-4 shrink-0 text-slate-500 transition-transform ${expanded ? 'rotate-180' : ''}`} />
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-sm text-slate-900">{item.business_name}</span>
+                        <span className="rounded-full bg-sky-100 px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wide text-sky-800">
+                          {item.channel}
+                        </span>
+                      </div>
+                      <div className="mt-1 text-xs text-slate-500">
+                        No reply recorded · Last sent {new Date(item.last_sent_at).toLocaleString()} · Follow-up time {new Date(item.due_at).toLocaleString()}
+                      </div>
+                      <div className="mt-1 text-xs text-slate-500">
+                        {isDue
+                          ? 'A follow-up can be prepared now.'
+                          : `Follow-up available in ${Math.floor(secondsRemaining / 60)}:${String(secondsRemaining % 60).padStart(2, '0')}.`}
+                        {item.channel === 'email' ? ' Email read status is not available.' : ''}
+                      </div>
                     </div>
                   </div>
-                  <div className="flex items-center gap-2">
-                    {hasPendingDraft ? (
-                      <span className="text-xs font-medium text-amber-700">Follow-up draft pending review below</span>
-                    ) : !isDue ? (
+                  <span className="flex items-center gap-2">
+                    {hasPendingDraft
+                      ? <span className="text-xs font-medium text-amber-700">Draft pending review</span>
+                      : <span className="text-xs font-medium text-slate-600">{isDue ? 'Ready for follow-up' : 'Waiting'}</span>}
+                  </span>
+                </button>
+                {expanded && (
+                  <div id={`waiting-message-${item.prospect_id}`} className="space-y-3 border-t border-slate-100 p-4">
+                    <div className="rounded-xl bg-slate-50 p-3">
+                      <div className="mb-1 flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-600">
+                        <span>Last message sent{item.last_sent_message?.subject ? `: ${item.last_sent_message.subject}` : ''}</span>
+                        <span className="rounded-full bg-slate-200 px-2 py-0.5 uppercase tracking-wide text-slate-700">{item.channel}</span>
+                      </div>
+                      <p className="whitespace-pre-line text-sm text-slate-700">{item.last_sent_message?.content || 'Message content unavailable.'}</p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {hasPendingDraft ? (
+                        <span className="text-xs font-medium text-amber-700">Open the pending draft below to review and send it.</span>
+                      ) : !isDue ? (
+                        <button
+                          type="button"
+                          disabled
+                          className="cursor-not-allowed rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-500"
+                        >
+                          Waiting period
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => handleDraftFollowUp(item)}
+                          className="px-3 py-1.5 rounded-lg bg-sky-600 text-white text-xs font-medium hover:bg-sky-700"
+                        >
+                          Create follow-up draft
+                        </button>
+                      )}
                       <button
                         type="button"
-                        disabled
-                        className="cursor-not-allowed rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-500"
+                        onClick={() => handleSnooze(item.prospect_id)}
+                        className="px-3 py-1.5 rounded-lg border border-slate-200 text-xs text-slate-700 hover:bg-slate-50"
                       >
-                        Waiting period
+                        Snooze 3d
                       </button>
-                    ) : (
-                      <button
-                        onClick={() => handleDraftFollowUp(item)}
-                        className="px-3 py-1.5 rounded-lg bg-sky-600 text-white text-xs font-medium hover:bg-sky-700"
-                      >
-                        Create follow-up draft
-                      </button>
-                    )}
-                    <button
-                      onClick={() => handleSnooze(item.prospect_id)}
-                      className="px-3 py-1.5 rounded-lg border border-slate-200 text-xs text-slate-700 hover:bg-slate-50"
-                    >
-                      Snooze 3d
-                    </button>
+                      {!hasPendingDraft && (
+                        <button
+                          type="button"
+                          onClick={() => handleCancelWaitingFollowUp(item)}
+                          disabled={cancellingWaitingId === item.prospect_id}
+                          className="inline-flex items-center gap-1 rounded-lg border border-rose-200 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                          {cancellingWaitingId === item.prospect_id ? 'Cancelling…' : 'Cancel follow-up'}
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
-                <div className="rounded-xl bg-slate-50 p-3">
-                  <div className="mb-1 flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-600">
-                    <span>Last message sent{item.last_sent_message?.subject ? `: ${item.last_sent_message.subject}` : ''}</span>
-                    <span className="rounded-full bg-slate-200 px-2 py-0.5 uppercase tracking-wide text-slate-700">{item.channel}</span>
-                  </div>
-                  <p className="whitespace-pre-line text-sm text-slate-700">{item.last_sent_message?.content || 'Message content unavailable.'}</p>
-                </div>
+                )}
               </article>
             )
           })}
@@ -282,22 +368,40 @@ export default function FollowUpsPage() {
           <p className="text-sm text-slate-500">No pending follow-up drafts.</p>
         ) : (
           <div className="space-y-3">
-            {drafts.map((d) => (
-              <div key={d.id} className="p-4 rounded-xl border border-slate-200 space-y-2">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <div className="text-sm font-semibold text-slate-900">{d.business_name}</div>
-                      <span className="rounded-full bg-sky-100 px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wide text-sky-800">{d.channel}</span>
+            {orderedDrafts.map((d) => {
+              const expanded = expandedDraftIds.includes(d.id)
+              return (
+              <article key={d.id} className="rounded-xl border border-slate-200">
+                <button
+                  type="button"
+                  aria-expanded={expanded}
+                  aria-controls={`draft-message-${d.id}`}
+                  onClick={() => toggleExpanded(d.id, setExpandedDraftIds)}
+                  className="flex w-full flex-wrap items-center justify-between gap-3 rounded-xl p-4 text-left hover:bg-slate-50"
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-3">
+                    <ChevronDown className={`h-4 w-4 shrink-0 text-slate-500 transition-transform ${expanded ? 'rotate-180' : ''}`} />
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="text-sm font-semibold text-slate-900">{d.business_name}</div>
+                        <span className="rounded-full bg-sky-100 px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wide text-sky-800">{d.channel}</span>
+                      </div>
+                      <div className="mt-1 text-xs text-slate-500">
+                        Draft created {d.created_at ? new Date(d.created_at).toLocaleString() : 'timestamp unavailable'}
+                        {d.subject ? ` · ${d.subject}` : ''}
+                      </div>
                     </div>
-                    {d.subject && <div className="mt-1 text-xs font-medium text-slate-700">{d.subject}</div>}
                   </div>
                   <MessageStatusBadge status={d.status} />
-                </div>
-                <p className="text-xs text-slate-600 whitespace-pre-line">{d.content}</p>
-                <div className="flex items-center gap-2">
+                </button>
+                {expanded && (
+                <div id={`draft-message-${d.id}`} className="space-y-3 border-t border-slate-100 p-4">
+                  {d.subject && <div className="text-sm font-semibold text-slate-800">{d.subject}</div>}
+                  <p className="text-sm text-slate-700 whitespace-pre-line">{d.content}</p>
+                  <div className="flex flex-wrap items-center gap-2">
                   {d.status !== 'approved' && (
                     <button
+                      type="button"
                       onClick={() => handleApprove(d.id)}
                       className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-medium inline-flex items-center gap-1"
                     >
@@ -305,6 +409,7 @@ export default function FollowUpsPage() {
                     </button>
                   )}
                   <button
+                    type="button"
                     onClick={() => handleSend(d)}
                     disabled={!(d.status === 'awaiting_approval' || d.status === 'approved') || !d.target_contact}
                     className="px-3 py-1.5 rounded-lg bg-sky-600 text-white text-xs font-medium disabled:opacity-40 inline-flex items-center gap-1"
@@ -315,15 +420,27 @@ export default function FollowUpsPage() {
                   </button>
                   {d.status === 'approved' && openedDraftIds.includes(d.id) && (
                     <button
+                      type="button"
                       onClick={() => handleConfirmManualSend(d)}
                       className="px-3 py-1.5 rounded-lg border border-emerald-300 text-emerald-800 text-xs font-medium hover:bg-emerald-50"
                     >
                       I sent it
                     </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={() => handleCancelDraft(d)}
+                    disabled={cancellingDraftId === d.id}
+                    className="inline-flex items-center gap-1 rounded-lg border border-rose-200 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    {cancellingDraftId === d.id ? 'Cancelling…' : 'Cancel draft'}
+                  </button>
+                  </div>
                 </div>
-              </div>
-            ))}
+                )}
+              </article>
+            )})}
           </div>
         )}
       </div>

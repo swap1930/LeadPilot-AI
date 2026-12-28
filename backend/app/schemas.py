@@ -182,6 +182,12 @@ class InboundReplyRecordRequest(BaseModel):
     content: str = Field(min_length=1, max_length=5000)
 
 
+class InboxConversationDeleteRequest(BaseModel):
+    prospect_id: str
+    channel: ChannelType
+    thread_id: Optional[str] = None
+
+
 class FollowUpDraftRequest(BaseModel):
     prospect_id: str
     campaign_id: Optional[str] = None
