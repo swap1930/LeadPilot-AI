@@ -5,7 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.db import get_db, reset_db_for_tests
-from app.main import create_app
+from app.main import app as deployed_app, create_app
 from app.security import decrypt_secret, utc_now
 from app.config import Settings
 from app.services.email_service import SMTPNotConfiguredError, send_email
@@ -69,6 +69,22 @@ def test_health_endpoint_does_not_require_database_startup():
     assert response.status_code == 200
     assert response.json()["status"] == "ok"
     initialize_database.assert_not_called()
+
+
+def test_unhandled_auth_errors_include_cors_headers(monkeypatch):
+    def fail_database():
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr("app.routers.auth.get_db", fail_database)
+    with TestClient(deployed_app, raise_server_exceptions=False) as test_client:
+        response = test_client.post(
+            "/api/auth/login",
+            json={"email": "missing-user@example.com", "password": "NotARealPassword123!"},
+            headers={"Origin": "http://localhost:5173"},
+        )
+
+    assert response.status_code == 500
+    assert response.headers["access-control-allow-origin"] == "http://localhost:5173"
 
 
 def _signup_and_headers(client: TestClient, email: str, name: str = "Test User") -> dict[str, str]:

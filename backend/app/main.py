@@ -61,3 +61,10 @@ def create_app() -> FastAPI:
 
 
 app = create_app()
+app = CORSMiddleware(
+    app=app,
+    allow_origins=get_settings().cors_origins_list,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)

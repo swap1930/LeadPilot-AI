@@ -23,7 +23,7 @@ cd backend
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 copy .env.example .env
-# Optional: set MONGODB_URI in .env for MongoDB Atlas (leave empty for local persistent JSON/mongomock mode)
+# Set MONGODB_URI for MongoDB Atlas in production. The local JSON/mongomock fallback is for development only.
 .venv\Scripts\python.exe -m uvicorn app.main:app --reload --port 8000
 ```
 
@@ -46,3 +46,5 @@ npm run dev
 ```
 
 Open `http://localhost:5173`, sign up for an account, and start searching on `/search`.
+
+For Vercel deployments, configure `MONGODB_URI` and `MONGODB_DB_NAME` in the backend project's environment variables. Also set `CORS_ORIGINS` to include the exact frontend origin (for example, `https://leadpilot-ai-lemon.vercel.app`). Serverless deployments should use MongoDB Atlas rather than the local JSON/mongomock fallback.
