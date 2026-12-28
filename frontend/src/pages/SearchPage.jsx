@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
   Search,
@@ -20,10 +20,10 @@ import {
 } from 'lucide-react'
 import { api, extractErrorMessage } from '../api/client'
 import { WebsiteStatusBadge } from '../components/StatusBadge'
-import BusinessMap from '../components/BusinessMap'
 import ConfirmDialog from '../components/ConfirmDialog'
 
 const QUICK_CATEGORIES = ['Restaurants', 'Hotels', 'Hospitals', 'Clinics', 'Gyms', 'Schools', 'Salons', 'Real Estate']
+const BusinessMap = lazy(() => import('../components/BusinessMap'))
 
 export default function SearchPage() {
   const [businessType, setBusinessType] = useState('Restaurants')
@@ -41,6 +41,7 @@ export default function SearchPage() {
   const [showMap, setShowMap] = useState(true)
   const [page, setPage] = useState(1)
   const [loading, setLoading] = useState(false)
+  const [mapReadyForSearchId, setMapReadyForSearchId] = useState(null)
   const [refreshingId, setRefreshingId] = useState(null)
   const [error, setError] = useState('')
   const [copiedId, setCopiedId] = useState('')
@@ -66,6 +67,21 @@ export default function SearchPage() {
   useEffect(() => {
     loadSidebarData()
   }, [])
+
+  useEffect(() => {
+    const searchId = searchMeta?.search_id
+    if (!searchId) return
+
+    let timeoutId
+    const frameId = requestAnimationFrame(() => {
+      timeoutId = window.setTimeout(() => setMapReadyForSearchId(searchId), 0)
+    })
+
+    return () => {
+      cancelAnimationFrame(frameId)
+      if (timeoutId !== undefined) window.clearTimeout(timeoutId)
+    }
+  }, [searchMeta?.search_id])
 
   const showToast = (msg) => {
     setToast(msg)
@@ -482,16 +498,12 @@ export default function SearchPage() {
           {!hasSearchLayout ? (
             showMap ? <section className="flex h-[min(70vh,600px)] min-h-[460px] flex-col rounded-2xl border border-slate-200 bg-white p-4">
               <h2 className="mb-3 text-sm font-semibold text-slate-900">Business map</h2>
-              <BusinessMap center={null} businesses={[]} fill />
+              <Suspense fallback={<div className="min-h-0 flex-1 rounded-xl bg-slate-50 animate-pulse" />}>
+                <BusinessMap center={null} businesses={[]} fill />
+              </Suspense>
             </section> : null
           ) : (
           <>
-          {showMap && searchMeta && (
-            <section className="rounded-2xl border border-slate-200 bg-white p-3 space-y-2">
-              <h2 className="text-sm font-semibold text-slate-900">Business map</h2>
-              <BusinessMap center={searchMeta.center} businesses={results} height="340px" />
-            </section>
-          )}
           {searchMeta && (
             <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-slate-200 rounded-xl px-4 py-3">
               <div className="text-sm text-slate-700">
@@ -687,6 +699,20 @@ export default function SearchPage() {
               </p>
             </div>
           ) : null}
+          {showMap && searchMeta && (
+            <section className="rounded-2xl border border-slate-200 bg-white p-3 space-y-2">
+              <h2 className="text-sm font-semibold text-slate-900">Business map</h2>
+              {mapReadyForSearchId === searchMeta.search_id ? (
+                <Suspense
+                  fallback={<div className="h-[340px] rounded-xl border border-slate-200 bg-slate-50 animate-pulse" />}
+                >
+                  <BusinessMap center={searchMeta.center} businesses={results} height="340px" />
+                </Suspense>
+              ) : (
+                <div className="h-[340px] rounded-xl border border-slate-200 bg-slate-50 animate-pulse" />
+              )}
+            </section>
+          )}
           </>
           )}
         </div>
