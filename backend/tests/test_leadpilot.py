@@ -58,6 +58,19 @@ def client():
         yield tc
 
 
+def test_health_endpoint_does_not_require_database_startup():
+    app = create_app()
+    with patch("app.db.init_db") as initialize_database, patch("app.main.start_scheduler"), patch(
+        "app.main.stop_scheduler"
+    ):
+        with TestClient(app) as test_client:
+            response = test_client.get("/api/health")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
+    initialize_database.assert_not_called()
+
+
 def _signup_and_headers(client: TestClient, email: str, name: str = "Test User") -> dict[str, str]:
     resp = client.post(
         "/api/auth/signup",

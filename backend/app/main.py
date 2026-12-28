@@ -5,7 +5,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import get_settings
-from app.db import close_db, init_db
+from app.db import close_db
 from app.routers import auth, campaigns_outreach, discovery, integrations, prospects, tracking
 from app.services.scheduler import start_scheduler, stop_scheduler
 
@@ -17,7 +17,6 @@ logging.basicConfig(
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    init_db()
     start_scheduler()
     try:
         yield
