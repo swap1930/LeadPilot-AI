@@ -113,7 +113,15 @@ def init_db(force_mock: bool = False) -> Any:
         if _db is not None and not force_mock:
             return _db
         if settings.MONGODB_URI and not force_mock:
-            _client = MongoClient(settings.MONGODB_URI, serverSelectionTimeoutMS=5000)
+            mongodb_uri = settings.MONGODB_URI.strip()
+            if len(mongodb_uri) >= 2 and mongodb_uri[0] == mongodb_uri[-1] and mongodb_uri[0] in {"'", '"'}:
+                mongodb_uri = mongodb_uri[1:-1].strip()
+            if not mongodb_uri.startswith(("mongodb://", "mongodb+srv://")):
+                raise ValueError(
+                    "Invalid MONGODB_URI. Set it to the MongoDB connection string from Atlas, "
+                    "beginning with 'mongodb+srv://' or 'mongodb://', without surrounding quotes."
+                )
+            _client = MongoClient(mongodb_uri, serverSelectionTimeoutMS=5000)
             _client.admin.command("ping")
             _db = _client[settings.MONGODB_DB_NAME]
             _is_local_mock = False

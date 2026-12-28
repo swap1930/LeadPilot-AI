@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from fastapi.testclient import TestClient
 
-from app.db import get_db, reset_db_for_tests
+from app.db import get_db, init_db, reset_db_for_tests
 from app.main import app as deployed_app, create_app
 from app.security import decrypt_secret, utc_now
 from app.config import Settings
@@ -85,6 +85,19 @@ def test_unhandled_auth_errors_include_cors_headers(monkeypatch):
 
     assert response.status_code == 500
     assert response.headers["access-control-allow-origin"] == "http://localhost:5173"
+
+
+def test_init_db_rejects_invalid_mongodb_uri_with_actionable_error(monkeypatch):
+    monkeypatch.setattr("app.db._db", None)
+    monkeypatch.setattr(
+        "app.db.get_settings",
+        lambda: Settings(MONGODB_URI="cluster0.example.mongodb.net"),
+    )
+    with patch("app.db.MongoClient") as mongo_client:
+        with pytest.raises(ValueError, match="MONGODB_URI.*mongodb\\+srv://"):
+            init_db()
+
+    mongo_client.assert_not_called()
 
 
 def _signup_and_headers(client: TestClient, email: str, name: str = "Test User") -> dict[str, str]:
