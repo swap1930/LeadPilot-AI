@@ -3,11 +3,25 @@ from collections import Counter
 from datetime import timedelta
 from typing import Any, Optional
 
-from app.config import get_settings
 from app.db import save_local_snapshot
 from app.security import ensure_utc, utc_now
 from app.services.ai_service import classify_reply_text
 from app.services.outreach_service import add_suppression, get_prospect_target_contact
+
+FOLLOW_UP_WAIT_MINUTES = 1
+MAX_FOLLOW_UP_ATTEMPTS = 3
+
+
+def count_sent_follow_ups(db: Any, user_id: str, prospect_id: str) -> int:
+    return db.messages.count_documents(
+        {
+            "user_id": user_id,
+            "prospect_id": prospect_id,
+            "direction": "outbound",
+            "is_follow_up": True,
+            "status": {"$in": ["sent", "delivered"]},
+        }
+    )
 
 
 def record_activity(
@@ -117,12 +131,7 @@ def record_inbound_reply(
 
 
 def compute_follow_ups_due(db: Any, user_id: str) -> list[dict[str, Any]]:
-    settings = get_settings()
     now = utc_now()
-    user = db.users.find_one({"_id": user_id}) or {}
-    default_wait_days = (user.get("settings") or {}).get(
-        "default_no_response_days", settings.DEFAULT_NO_RESPONSE_DAYS
-    )
 
     prospects = list(db.prospects.find({"user_id": user_id, "excluded": {"$ne": True}}))
     due_items: list[dict[str, Any]] = []
@@ -131,57 +140,83 @@ def compute_follow_ups_due(db: Any, user_id: str) -> list[dict[str, Any]]:
         if prospect.get("status") in ("not_interested", "converted", "excluded"):
             continue
         snoozed_until = prospect.get("follow_up_snoozed_until")
-        if snoozed_until and ensure_utc(snoozed_until) > now:
+
+        msgs = list(db.messages.find({"user_id": user_id, "prospect_id": prospect["_id"]}))
+        outbound_sent = [
+            message for message in msgs
+            if message.get("direction") == "outbound"
+            and message.get("status") in ("sent", "delivered")
+            and (message.get("sent_at") or message.get("created_at"))
+        ]
+        if not outbound_sent:
             continue
 
-        msgs = list(
-            db.messages.find({"user_id": user_id, "prospect_id": prospect["_id"]}).sort("created_at", 1)
+        last_outbound = max(
+            outbound_sent,
+            key=lambda message: ensure_utc(message.get("sent_at") or message.get("created_at")),
         )
-        outbound_sent = [m for m in msgs if m.get("direction") == "outbound" and m.get("status") in ("sent", "delivered")]
-        inbound = [m for m in msgs if m.get("direction") == "inbound"]
-        if not outbound_sent or inbound:
+        sent_at_value = last_outbound.get("sent_at") or last_outbound.get("created_at")
+        if not sent_at_value:
+            continue
+        sent_at = ensure_utc(sent_at_value)
+        has_reply_after_last_send = any(
+            message.get("direction") == "inbound"
+            and (message.get("created_at") or message.get("sent_at"))
+            and ensure_utc(message.get("created_at") or message.get("sent_at")) > sent_at
+            for message in msgs
+        )
+        if has_reply_after_last_send:
             continue
 
-        last_outbound = outbound_sent[-1]
-        sent_at = last_outbound.get("sent_at") or last_outbound.get("created_at")
-        if not sent_at:
+        follow_up_count = count_sent_follow_ups(db, user_id, prospect["_id"])
+        is_exhausted = follow_up_count >= MAX_FOLLOW_UP_ATTEMPTS
+        if is_exhausted and prospect.get("follow_up_exhausted_dismissed"):
             continue
-        sent_at = ensure_utc(sent_at)
+        if not is_exhausted and snoozed_until and ensure_utc(snoozed_until) > now:
+            continue
 
-        wait_days = default_wait_days
-        if last_outbound.get("campaign_id"):
-            camp = db.campaigns.find_one({"_id": last_outbound["campaign_id"], "user_id": user_id})
-            if camp and camp.get("follow_up_wait_days"):
-                wait_days = int(camp["follow_up_wait_days"])
-
-        due_at = sent_at + timedelta(days=wait_days)
-        if now >= due_at:
-            biz = db.businesses.find_one({"_id": prospect["business_id"]})
-            pending_follow_up = db.messages.find_one(
-                {
-                    "user_id": user_id,
-                    "prospect_id": prospect["_id"],
-                    "is_follow_up": True,
-                    "status": {"$in": ["draft", "awaiting_approval", "approved"]},
-                }
-            )
-            due_items.append(
-                {
-                    "prospect_id": prospect["_id"],
-                    "business_id": prospect["business_id"],
-                    "business_name": biz.get("name") if biz else "Unknown",
-                    "campaign_id": last_outbound.get("campaign_id"),
-                    "channel": last_outbound.get("channel", "email"),
-                    "target_contact": get_prospect_target_contact(
-                        db, biz or {}, last_outbound.get("channel", "email")
-                    ),
-                    "last_sent_at": sent_at,
-                    "due_at": due_at,
-                    "wait_days": wait_days,
-                    "status": "no_response_follow_up_due",
-                    "pending_draft_id": pending_follow_up["_id"] if pending_follow_up else None,
-                }
-            )
+        due_at = sent_at + timedelta(minutes=FOLLOW_UP_WAIT_MINUTES)
+        is_due = now >= due_at and not is_exhausted
+        biz = db.businesses.find_one({"_id": prospect["business_id"]})
+        pending_follow_up = db.messages.find_one(
+            {
+                "user_id": user_id,
+                "prospect_id": prospect["_id"],
+                "is_follow_up": True,
+                "status": {"$in": ["draft", "awaiting_approval", "approved"]},
+            }
+        )
+        due_items.append(
+            {
+                "prospect_id": prospect["_id"],
+                "business_id": prospect["business_id"],
+                "business_name": biz.get("name") if biz else "Unknown",
+                "campaign_id": last_outbound.get("campaign_id"),
+                "channel": last_outbound.get("channel", "email"),
+                "target_contact": get_prospect_target_contact(
+                    db, biz or {}, last_outbound.get("channel", "email")
+                ),
+                "last_sent_message": {
+                    "subject": last_outbound.get("subject"),
+                    "content": last_outbound.get("content", ""),
+                    "sent_at": sent_at,
+                },
+                "last_sent_at": sent_at,
+                "due_at": due_at,
+                "wait_minutes": FOLLOW_UP_WAIT_MINUTES,
+                "follow_up_count": follow_up_count,
+                "is_due": is_due,
+                "is_exhausted": is_exhausted,
+                "status": (
+                    "no_response_after_max_follow_ups"
+                    if is_exhausted
+                    else "no_response_follow_up_due"
+                    if is_due
+                    else "waiting_for_reply"
+                ),
+                "pending_draft_id": pending_follow_up["_id"] if pending_follow_up else None,
+            }
+        )
 
     return due_items
 

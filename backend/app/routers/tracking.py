@@ -15,8 +15,10 @@ from app.security import get_current_user, utc_now
 from app.services.ai_service import generate_follow_up_draft
 from app.services.outreach_service import get_prospect_target_contact
 from app.services.tracking_service import (
+    MAX_FOLLOW_UP_ATTEMPTS,
     build_analytics_overview,
     compute_follow_ups_due,
+    count_sent_follow_ups,
     record_activity,
     record_inbound_reply,
 )
@@ -182,7 +184,9 @@ def get_analytics_overview(current_user: dict[str, Any] = Depends(get_current_us
 def list_follow_ups(current_user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
     db = get_db()
     user_id = current_user["_id"]
-    due_items = compute_follow_ups_due(db, user_id)
+    follow_up_items = compute_follow_ups_due(db, user_id)
+    due_items = [item for item in follow_up_items if not item["is_exhausted"]]
+    exhausted_items = [item for item in follow_up_items if item["is_exhausted"]]
     drafts = list(
         db.messages.find(
             {
@@ -198,7 +202,11 @@ def list_follow_ups(current_user: dict[str, Any] = Depends(get_current_user)) ->
         business = db.businesses.find_one({"_id": prospect["business_id"]}) if prospect else None
         d["business_name"] = business.get("name", "Unknown Business") if business else "Unknown Business"
         d["target_contact"] = get_prospect_target_contact(db, business or {}, d.get("channel", "email"))
-    return {"due_follow_ups": due_items, "pending_drafts": drafts}
+    return {
+        "due_follow_ups": due_items,
+        "exhausted_follow_ups": exhausted_items,
+        "pending_drafts": drafts,
+    }
 
 
 @router.post("/api/follow-ups/draft", status_code=status.HTTP_201_CREATED)
@@ -214,6 +222,20 @@ async def create_follow_up_draft(
     business = db.businesses.find_one({"_id": prospect["business_id"]})
     if not business:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Business not found")
+    due_item = next(
+        (item for item in compute_follow_ups_due(db, user_id) if item["prospect_id"] == prospect["_id"]),
+        None,
+    )
+    if not due_item or not due_item["is_due"] or due_item["is_exhausted"]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This prospect is still within the reply waiting period or has already replied.",
+        )
+    if due_item["pending_draft_id"]:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A follow-up draft is already awaiting review for this prospect.",
+        )
 
     settings = current_user.get("settings") or {}
     draft = await generate_follow_up_draft(
@@ -227,9 +249,9 @@ async def create_follow_up_draft(
     msg_doc = {
         "_id": msg_id,
         "user_id": user_id,
-        "campaign_id": payload.campaign_id,
+        "campaign_id": due_item["campaign_id"],
         "prospect_id": prospect["_id"],
-        "channel": payload.channel,
+        "channel": due_item["channel"],
         "direction": "outbound",
         "subject": draft["subject"],
         "content": draft["content"],
@@ -254,6 +276,11 @@ def approve_follow_up(
     msg = db.messages.find_one({"_id": follow_up_id, "user_id": current_user["_id"], "is_follow_up": True})
     if not msg:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Follow-up draft not found")
+    if count_sent_follow_ups(db, current_user["_id"], msg["prospect_id"]) >= MAX_FOLLOW_UP_ATTEMPTS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This prospect has reached the maximum of three sent follow-ups.",
+        )
     now = utc_now()
     db.messages.update_one(
         {"_id": follow_up_id},
@@ -282,3 +309,26 @@ def snooze_follow_up(
     )
     save_local_snapshot()
     return {"prospect_id": prospect_id, "snoozed_until": until}
+
+
+@router.post("/api/follow-ups/{prospect_id}/dismiss-exhausted")
+def dismiss_exhausted_follow_up(
+    prospect_id: str,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, str]:
+    db = get_db()
+    user_id = current_user["_id"]
+    prospect = db.prospects.find_one({"_id": prospect_id, "user_id": user_id})
+    if not prospect:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Prospect not found")
+    if count_sent_follow_ups(db, user_id, prospect_id) < MAX_FOLLOW_UP_ATTEMPTS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only prospects with three sent follow-ups can be dismissed from this section.",
+        )
+    db.prospects.update_one(
+        {"_id": prospect_id, "user_id": user_id},
+        {"$set": {"follow_up_exhausted_dismissed": True, "updated_at": utc_now()}},
+    )
+    save_local_snapshot()
+    return {"prospect_id": prospect_id, "status": "dismissed"}

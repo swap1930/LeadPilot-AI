@@ -7,8 +7,47 @@ from fastapi.testclient import TestClient
 from app.db import get_db, reset_db_for_tests
 from app.main import create_app
 from app.security import decrypt_secret, utc_now
-from app.services.email_service import SMTPNotConfiguredError
+from app.config import Settings
+from app.services.email_service import SMTPNotConfiguredError, send_email
 from app.services.enrichment_service import extract_contacts_from_html
+from app.services.outreach_service import get_prospect_target_contact, normalize_email_recipients
+
+
+def test_email_recipients_are_deduplicated_and_kept_complete():
+    raw_addresses = "info@sample.com; sales@sample.com, INFO@SAMPLE.COM"
+    recipients = normalize_email_recipients(raw_addresses)
+    assert recipients == ["info@sample.com", "sales@sample.com"]
+    assert get_prospect_target_contact(None, {"email": raw_addresses}, "email") == "; ".join(recipients)
+
+
+def test_send_email_delivers_once_to_each_distinct_recipient():
+    settings = Settings(
+        SMTP_HOST="smtp.example.com",
+        SMTP_PORT=25,
+        SMTP_USERNAME="sender@example.com",
+        SMTP_PASSWORD="secret",
+        SMTP_FROM_EMAIL="sender@example.com",
+        SMTP_FROM_NAME="Sender",
+        SMTP_USE_SSL=False,
+        SMTP_USE_STARTTLS=False,
+    )
+    with patch("app.services.email_service.smtplib.SMTP") as smtp_factory:
+        smtp_factory.return_value.__enter__.return_value.send_message.return_value = {}
+        message_id = send_email(
+            "first@example.com; second@example.net; FIRST@example.com",
+            "Hello",
+            "Test message",
+            settings,
+        )
+
+    assert message_id
+    smtp_server = smtp_factory.return_value.__enter__.return_value
+    sent_message = smtp_server.send_message.call_args.args[0]
+    assert sent_message["To"] == "first@example.com, second@example.net"
+    assert smtp_server.send_message.call_args.kwargs["to_addrs"] == [
+        "first@example.com",
+        "second@example.net",
+    ]
 
 
 @pytest.fixture()
@@ -479,16 +518,26 @@ def test_follow_up_waiting_period(client: TestClient):
     )
     pros_id = client.post("/api/prospects", json={"business_id": "biz_fu_1"}, headers=headers).json()["prospect"]["id"]
     user = db.users.find_one({"email": "followup@agency.com"})
+    campaign_id = "camp_followup_test"
+    db.campaigns.insert_one(
+        {
+            "_id": campaign_id,
+            "user_id": user["_id"],
+            "follow_up_wait_days": 5,
+        }
+    )
 
-    # Insert an outbound sent message from 6 days ago (beyond default 5-day wait)
-    old_time = utc_now() - timedelta(days=6)
+    # The temporary follow-up window is one minute, regardless of the campaign's five-day setting.
+    old_time = utc_now() - timedelta(minutes=2)
     db.messages.insert_one(
         {
             "_id": "msg_old_1",
             "user_id": user["_id"],
             "prospect_id": pros_id,
             "channel": "email",
+            "campaign_id": campaign_id,
             "direction": "outbound",
+            "subject": "Website proposal",
             "content": "Initial note",
             "status": "sent",
             "sent_at": old_time,
@@ -501,6 +550,179 @@ def test_follow_up_waiting_period(client: TestClient):
     due = fu_resp.json()["due_follow_ups"]
     assert len(due) == 1
     assert due[0]["business_name"] == "Apex Gym"
+    assert due[0]["last_sent_message"]["subject"] == "Website proposal"
+    assert due[0]["last_sent_message"]["content"] == "Initial note"
+    assert due[0]["is_due"] is True
+    assert due[0]["wait_minutes"] == 1
+    assert due[0]["channel"] == "email"
+
+    db.businesses.insert_one(
+        {
+            "_id": "biz_fu_waiting",
+            "name": "Waiting Reply Cafe",
+            "category": "Cafe",
+            "address": "Pune",
+            "location": {"city": "Pune"},
+            "website_status": "not_checked",
+            "email": "hello@waiting.example",
+        }
+    )
+    waiting_prospect_id = client.post(
+        "/api/prospects",
+        json={"business_id": "biz_fu_waiting"},
+        headers=headers,
+    ).json()["prospect"]["id"]
+    recent_time = utc_now()
+    db.messages.insert_one(
+        {
+            "_id": "msg_waiting_reply",
+            "user_id": user["_id"],
+            "prospect_id": waiting_prospect_id,
+            "channel": "email",
+            "direction": "outbound",
+            "content": "Recent message awaiting a response.",
+            "status": "sent",
+            "sent_at": recent_time,
+            "created_at": recent_time,
+        }
+    )
+    refreshed_due = client.get("/api/follow-ups", headers=headers).json()["due_follow_ups"]
+    waiting_item = next(item for item in refreshed_due if item["prospect_id"] == waiting_prospect_id)
+    assert waiting_item["is_due"] is False
+    assert waiting_item["last_sent_message"]["content"] == "Recent message awaiting a response."
+    assert waiting_item["channel"] == "email"
+    too_early = client.post(
+        "/api/follow-ups/draft",
+        json={"prospect_id": waiting_prospect_id, "channel": "email"},
+        headers=headers,
+    )
+    assert too_early.status_code == 400
+    db.messages.insert_one(
+        {
+            "_id": "msg_waiting_reply_received",
+            "user_id": user["_id"],
+            "prospect_id": waiting_prospect_id,
+            "channel": "email",
+            "direction": "inbound",
+            "content": "Thanks, I will review this.",
+            "status": "reply_received",
+            "created_at": utc_now(),
+        }
+    )
+    after_reply = client.get("/api/follow-ups", headers=headers).json()["due_follow_ups"]
+    assert all(item["prospect_id"] != waiting_prospect_id for item in after_reply)
+
+    db.businesses.insert_one(
+        {
+            "_id": "biz_fu_exhausted",
+            "name": "Exhausted Follow-up Prospect",
+            "category": "Cafe",
+            "address": "Pune",
+            "location": {"city": "Pune"},
+            "website_status": "not_checked",
+            "email": "hello@exhausted.example",
+        }
+    )
+    exhausted_prospect_id = client.post(
+        "/api/prospects",
+        json={"business_id": "biz_fu_exhausted"},
+        headers=headers,
+    ).json()["prospect"]["id"]
+    user_id = user["_id"]
+    db.messages.insert_one(
+        {
+            "_id": "msg_exhausted_initial",
+            "user_id": user_id,
+            "prospect_id": exhausted_prospect_id,
+            "channel": "email",
+            "direction": "outbound",
+            "content": "Initial message",
+            "status": "sent",
+            "sent_at": old_time,
+            "created_at": old_time,
+        }
+    )
+    for attempt in range(1, 4):
+        sent_time = utc_now() - timedelta(minutes=2)
+        db.messages.insert_one(
+            {
+                "_id": f"msg_exhausted_followup_{attempt}",
+                "user_id": user_id,
+                "prospect_id": exhausted_prospect_id,
+                "channel": "email",
+                "direction": "outbound",
+                "content": f"Follow-up attempt {attempt}",
+                "status": "sent",
+                "is_follow_up": True,
+                "sent_at": sent_time,
+                "created_at": sent_time,
+            }
+        )
+    exhausted_response = client.get("/api/follow-ups", headers=headers)
+    assert exhausted_response.status_code == 200
+    exhausted_items = exhausted_response.json()["exhausted_follow_ups"]
+    exhausted_item = next(item for item in exhausted_items if item["prospect_id"] == exhausted_prospect_id)
+    assert exhausted_item["follow_up_count"] == 3
+    assert exhausted_item["is_exhausted"] is True
+    assert all(item["prospect_id"] != exhausted_prospect_id for item in exhausted_response.json()["due_follow_ups"])
+    blocked_draft = client.post(
+        "/api/follow-ups/draft",
+        json={"prospect_id": exhausted_prospect_id, "channel": "email"},
+        headers=headers,
+    )
+    assert blocked_draft.status_code == 400
+    db.messages.insert_one(
+        {
+            "_id": "msg_exhausted_fourth",
+            "user_id": user_id,
+            "prospect_id": exhausted_prospect_id,
+            "channel": "email",
+            "direction": "outbound",
+            "content": "This follow-up must not send.",
+            "status": "approved",
+            "is_follow_up": True,
+            "created_at": utc_now(),
+        }
+    )
+    blocked_send = client.post("/api/outreach/msg_exhausted_fourth/send", headers=headers)
+    assert blocked_send.status_code == 400
+    dismissed = client.post(
+        f"/api/follow-ups/{exhausted_prospect_id}/dismiss-exhausted",
+        headers=headers,
+    )
+    assert dismissed.status_code == 200
+    refreshed_exhausted = client.get("/api/follow-ups", headers=headers).json()["exhausted_follow_ups"]
+    assert all(item["prospect_id"] != exhausted_prospect_id for item in refreshed_exhausted)
+
+    follow_up_id = "msg_followup_test"
+    db.messages.insert_one(
+        {
+            "_id": follow_up_id,
+            "user_id": user["_id"],
+            "campaign_id": campaign_id,
+            "prospect_id": pros_id,
+            "channel": "email",
+            "direction": "outbound",
+            "subject": "Following up",
+            "content": "Just checking whether you saw my previous note.",
+            "status": "approved",
+            "is_follow_up": True,
+            "created_at": utc_now(),
+        }
+    )
+    with patch("app.routers.campaigns_outreach.ensure_smtp_configured"), patch(
+        "app.routers.campaigns_outreach.send_email",
+        return_value="<follow-up@example.com>",
+    ):
+        sent_follow_up = client.post(f"/api/outreach/{follow_up_id}/send", headers=headers)
+    assert sent_follow_up.status_code == 200, sent_follow_up.text
+    assert sent_follow_up.json()["message"]["status"] == "sent"
+    follow_ups_after_send = client.get("/api/follow-ups", headers=headers).json()["due_follow_ups"]
+    sent_item = next(item for item in follow_ups_after_send if item["prospect_id"] == pros_id)
+    assert sent_item["is_due"] is False
+    assert sent_item["follow_up_count"] == 1
+    assert sent_item["last_sent_message"]["content"] == "Just checking whether you saw my previous note."
+    assert sent_item["channel"] == "email"
 
 
 def test_profile_and_smtp_settings_are_saved_privately(client: TestClient):

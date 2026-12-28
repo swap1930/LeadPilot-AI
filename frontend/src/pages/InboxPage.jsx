@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { ChevronDown, MessageSquare, Trash2 } from 'lucide-react'
+import { ChevronDown, Filter, MessageSquare, Search, Trash2 } from 'lucide-react'
 import { api, extractErrorMessage } from '../api/client'
 import ConfirmDialog from '../components/ConfirmDialog'
 
@@ -19,7 +19,7 @@ function getTimestamp(value) {
 
 export default function InboxPage() {
   const [messages, setMessages] = useState([])
-  const [prospects, setProspects] = useState([])
+  const [search, setSearch] = useState('')
   const [filterClass, setFilterClass] = useState('all')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -27,19 +27,12 @@ export default function InboxPage() {
   const [messageToDelete, setMessageToDelete] = useState(null)
   const [deleting, setDeleting] = useState(false)
   const [notice, setNotice] = useState('')
-  const [replyProspectId, setReplyProspectId] = useState('')
-  const [replyChannel, setReplyChannel] = useState('email')
-  const [replyContent, setReplyContent] = useState('')
 
   const load = async () => {
     setLoading(true)
     try {
-      const [inboxResponse, prospectResponse] = await Promise.all([
-        api.get('/api/inbox'),
-        api.get('/api/prospects'),
-      ])
+      const inboxResponse = await api.get('/api/inbox')
       setMessages(inboxResponse.data.messages || [])
-      setProspects(prospectResponse.data.prospects || [])
     } catch (err) {
       setError(extractErrorMessage(err))
     } finally {
@@ -50,24 +43,6 @@ export default function InboxPage() {
   useEffect(() => {
     load()
   }, [])
-
-  const handleRecordReply = async (event) => {
-    event.preventDefault()
-    setError('')
-    try {
-      await api.post('/api/inbox/record-reply', {
-        prospect_id: replyProspectId,
-        channel: replyChannel,
-        content: replyContent,
-      })
-      setReplyContent('')
-      setNotice('Reply added to the conversation.')
-      setTimeout(() => setNotice(''), 3500)
-      await load()
-    } catch (err) {
-      setError(extractErrorMessage(err))
-    }
-  }
 
   const handleReclassify = async (msgId, classification) => {
     try {
@@ -107,6 +82,7 @@ export default function InboxPage() {
       id,
       messages: items.sort((a, b) => getTimestamp(a.created_at) - getTimestamp(b.created_at)),
     }))
+    .filter((conversation) => conversation.messages.some((message) => (message.business_name || '').toLowerCase().includes(search.trim().toLowerCase())))
     .filter((conversation) => filterClass === 'all' || conversation.messages.some((message) => message.classification === filterClass))
     .sort((a, b) => getTimestamp(b.messages[b.messages.length - 1]?.created_at) - getTimestamp(a.messages[a.messages.length - 1]?.created_at))
 
@@ -125,14 +101,33 @@ export default function InboxPage() {
         <div>
           <h1 className="text-xl font-bold text-slate-900">Inbox & Replies</h1>
           <p className="text-sm text-slate-600">
-            Review sent messages and received replies. Approved drafts appear only after you confirm they were sent.
+            Search company conversations to review sent messages and recorded replies. Email replies are not synced automatically.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+      </div>
+
+      {error && <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-sm text-rose-700">{error}</div>}
+      {notice && <div role="status" className="fixed bottom-5 right-5 z-40 rounded-xl bg-slate-900 px-4 py-2.5 text-sm text-white shadow-lg">{notice}</div>}
+
+      <div className="flex flex-col gap-3 sm:flex-row">
+        <label className="flex min-w-0 flex-1 items-center gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-3">
+          <Search className="h-4 w-4 shrink-0 text-slate-400" />
+          <input
+            type="search"
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            placeholder="Search conversations by company..."
+            aria-label="Search conversations by company"
+            className="w-full border-0 bg-transparent text-sm outline-none placeholder:text-slate-400 focus:ring-0"
+          />
+        </label>
+        <label className="flex items-center gap-2 rounded-2xl border border-slate-200 bg-white px-3 py-2">
+          <Filter className="h-4 w-4 text-slate-400" />
           <select
             value={filterClass}
             onChange={(event) => setFilterClass(event.target.value)}
-            className="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
+            aria-label="Filter conversations by reply classification"
+            className="min-w-36 border-0 bg-transparent text-sm text-slate-700 focus:ring-0"
           >
             <option value="all">All conversations</option>
             {CLASSIFICATIONS.map((classification) => (
@@ -141,50 +136,14 @@ export default function InboxPage() {
               </option>
             ))}
           </select>
-        </div>
+        </label>
       </div>
-
-      {error && <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-sm text-rose-700">{error}</div>}
-      {notice && <div role="status" className="fixed bottom-5 right-5 z-40 rounded-xl bg-slate-900 px-4 py-2.5 text-sm text-white shadow-lg">{notice}</div>}
-
-      <form onSubmit={handleRecordReply} className="grid grid-cols-1 gap-3 rounded-2xl border border-slate-200 bg-white p-4 md:grid-cols-12">
-        <select
-          required
-          value={replyProspectId}
-          onChange={(event) => setReplyProspectId(event.target.value)}
-          className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm md:col-span-4"
-        >
-          <option value="">Choose business for reply...</option>
-          {prospects.map((prospect) => (
-            <option key={prospect.id} value={prospect.id}>{prospect.business?.name || 'Unknown business'}</option>
-          ))}
-        </select>
-        <select
-          value={replyChannel}
-          onChange={(event) => setReplyChannel(event.target.value)}
-          className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm md:col-span-2"
-        >
-          <option value="email">Email</option>
-          <option value="whatsapp">WhatsApp</option>
-          <option value="instagram">Instagram</option>
-        </select>
-        <input
-          required
-          value={replyContent}
-          onChange={(event) => setReplyContent(event.target.value)}
-          placeholder="Paste the reply you received..."
-          className="rounded-xl border border-slate-300 px-3 py-2 text-sm md:col-span-4"
-        />
-        <button type="submit" className="rounded-xl bg-slate-900 px-4 py-2 text-sm font-medium text-white md:col-span-2">
-          Add reply
-        </button>
-      </form>
 
       {loading ? (
         <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center text-sm text-slate-500">Loading inbox...</div>
       ) : conversations.length === 0 ? (
         <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center text-sm text-slate-500">
-          No conversations found. After sending a draft, add a received reply above to keep the conversation together.
+          {search || filterClass !== 'all' ? 'No conversations match your search and filter.' : 'No conversations found.'}
         </div>
       ) : (
         <div className="space-y-3">

@@ -5,9 +5,22 @@ from app.db import save_local_snapshot
 from app.security import hash_contact_value, utc_now
 
 
+def normalize_email_recipients(value: str) -> list[str]:
+    recipients: list[str] = []
+    seen: set[str] = set()
+    for raw_address in value.replace(",", ";").split(";"):
+        address = raw_address.strip()
+        normalized = address.casefold()
+        if address and normalized not in seen:
+            recipients.append(address)
+            seen.add(normalized)
+    return recipients
+
+
 def get_prospect_target_contact(db: Any, business: dict[str, Any], channel: str) -> Optional[str]:
     if channel == "email":
-        return business.get("email")
+        emails = normalize_email_recipients(business.get("email") or "")
+        return "; ".join(emails) or None
     if channel == "whatsapp":
         return business.get("whatsapp") or business.get("phone")
     if channel == "instagram":
@@ -65,8 +78,10 @@ def check_outreach_eligibility(
         else:
             reasons.append(f"No public {channel} contact found for this business.")
 
-    if target and is_suppressed(db, user_id, channel, target):
-        reasons.append(f"Contact is on your {channel} suppression / opt-out list.")
+    if target:
+        contacts = normalize_email_recipients(target) if channel == "email" else [target]
+        if any(is_suppressed(db, user_id, channel, contact) for contact in contacts):
+            reasons.append(f"Contact is on your {channel} suppression / opt-out list.")
 
     if campaign_id:
         existing_sent = db.messages.find_one(

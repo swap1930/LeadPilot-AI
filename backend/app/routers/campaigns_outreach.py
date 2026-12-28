@@ -21,7 +21,7 @@ from app.services.email_service import (
     send_email,
 )
 from app.services.outreach_service import check_outreach_eligibility
-from app.services.tracking_service import record_activity
+from app.services.tracking_service import MAX_FOLLOW_UP_ATTEMPTS, count_sent_follow_ups, record_activity
 
 router = APIRouter(tags=["Campaigns & Outreach"])
 
@@ -414,6 +414,11 @@ def send_outreach_message(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This email is already being sent.")
     if msg.get("status") != "approved":
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Approve this email draft before sending.")
+    if msg.get("is_follow_up") and count_sent_follow_ups(db, user_id, msg["prospect_id"]) >= MAX_FOLLOW_UP_ATTEMPTS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This prospect has reached the maximum of three sent follow-ups.",
+        )
 
     try:
         smtp_settings = get_smtp_settings_for_user(db, user_id, get_settings())
@@ -432,7 +437,7 @@ def send_outreach_message(
         prospect=prospect,
         business=business,
         channel="email",
-        campaign_id=msg.get("campaign_id"),
+        campaign_id=None if msg.get("is_follow_up") else msg.get("campaign_id"),
     )
     if not eligible:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="; ".join(reasons))
@@ -520,6 +525,11 @@ def confirm_manual_outreach_sent(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Only approved outbound drafts can be confirmed as manually sent.")
     if msg.get("channel") not in ("whatsapp", "instagram"):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Email messages must be sent through the SMTP send action.")
+    if msg.get("is_follow_up") and count_sent_follow_ups(db, user_id, msg["prospect_id"]) >= MAX_FOLLOW_UP_ATTEMPTS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This prospect has reached the maximum of three sent follow-ups.",
+        )
 
     prospect = db.prospects.find_one({"_id": msg["prospect_id"], "user_id": user_id})
     business = db.businesses.find_one({"_id": prospect["business_id"]}) if prospect else None
@@ -531,7 +541,7 @@ def confirm_manual_outreach_sent(
         prospect=prospect,
         business=business,
         channel=msg["channel"],
-        campaign_id=msg.get("campaign_id"),
+        campaign_id=None if msg.get("is_follow_up") else msg.get("campaign_id"),
     )
     if not eligible:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="; ".join(reasons))

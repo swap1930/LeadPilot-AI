@@ -9,6 +9,7 @@ from cryptography.fernet import InvalidToken
 
 from app.config import Settings
 from app.security import decrypt_secret
+from app.services.outreach_service import normalize_email_recipients
 
 
 class SMTPNotConfiguredError(Exception):
@@ -74,11 +75,15 @@ def send_email(to_email: str, subject: str, content: str, settings: Settings) ->
 
     message = EmailMessage()
     try:
+        recipients = normalize_email_recipients(to_email)
+        if not recipients:
+            raise ValueError("No email recipient provided.")
+        recipient_addresses = [Address(addr_spec=recipient) for recipient in recipients]
         message["From"] = Address(
             display_name=settings.SMTP_FROM_NAME,
             addr_spec=settings.SMTP_FROM_EMAIL,
         )
-        message["To"] = Address(addr_spec=to_email)
+        message["To"] = ", ".join(str(address) for address in recipient_addresses)
     except ValueError as exc:
         raise SMTPDeliveryError("The configured sender or prospect email address is invalid.") from exc
     message["Subject"] = subject
@@ -109,7 +114,7 @@ def send_email(to_email: str, subject: str, content: str, settings: Settings) ->
                 server.starttls(context=context)
                 server.ehlo()
             server.login(settings.SMTP_USERNAME, settings.SMTP_PASSWORD)
-            refused = server.send_message(message)
+            refused = server.send_message(message, to_addrs=recipients)
             if refused:
                 raise smtplib.SMTPRecipientsRefused(refused)
     except smtplib.SMTPAuthenticationError as exc:

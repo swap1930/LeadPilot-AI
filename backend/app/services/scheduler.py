@@ -23,8 +23,10 @@ def run_follow_up_scan_job() -> None:
         due_total = 0
         for u in users:
             due_items = compute_follow_ups_due(db, u["_id"])
-            due_total += len(due_items)
+            due_total += sum(1 for item in due_items if item["is_due"] and not item["is_exhausted"])
             for item in due_items:
+                if not item["is_due"] or item["is_exhausted"]:
+                    continue
                 existing_act = db.activities.find_one(
                     {
                         "user_id": u["_id"],
