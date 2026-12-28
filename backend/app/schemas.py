@@ -70,6 +70,8 @@ class UserProfileUpdate(BaseModel):
     service_offer: Optional[str] = Field(default=None, max_length=400)
     default_no_response_days: Optional[int] = Field(default=None, ge=1, le=30)
     ai_provider: Optional[Literal["huggingface", "template"]] = None
+    whatsapp_number: Optional[str] = Field(default=None, max_length=30)
+    instagram_username: Optional[str] = Field(default=None, max_length=50)
 
 
 # --- Discovery & Search ---
@@ -156,10 +158,6 @@ class OutreachUpdateDraftRequest(BaseModel):
     content: str = Field(min_length=5, max_length=5000)
 
 
-class OutreachSendRequest(BaseModel):
-    idempotency_key: Optional[str] = Field(default=None, max_length=120)
-
-
 # --- Inbox & Follow-ups ---
 class MessageClassificationRequest(BaseModel):
     classification: ReplyClassification
@@ -185,16 +183,6 @@ class FollowUpActionRequest(BaseModel):
 
 
 # --- Integrations & Webhooks ---
-class EmailConnectRequest(BaseModel):
-    provider: Literal["gmail_oauth", "smtp_custom"] = "gmail_oauth"
-    account_email: EmailStr
-    access_token: Optional[str] = None
-    refresh_token: Optional[str] = None
-    app_password: Optional[str] = None
-    smtp_host: Optional[str] = None
-    smtp_port: Optional[int] = 587
-
-
 class WebhookEventPayload(BaseModel):
     event_id: str
     provider_message_id: Optional[str] = None

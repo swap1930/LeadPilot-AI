@@ -1,5 +1,8 @@
 import { useEffect, useState } from 'react'
-import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid } from 'recharts'
+import {
+  BarChart, Bar, LineChart, Line, PieChart, Pie, Cell, XAxis, YAxis,
+  Tooltip, ResponsiveContainer, CartesianGrid, Legend,
+} from 'recharts'
 import { Info } from 'lucide-react'
 import { api, extractErrorMessage } from '../api/client'
 
@@ -22,6 +25,12 @@ export default function AnalyticsPage() {
   }
 
   const m = data.metrics || {}
+  const campaignData = data.campaign_breakdown || []
+  const trendData = data.activity_trend || []
+  const replyClassifications = data.reply_classifications || []
+  const deliveryRate = m.messages_sent ? Math.round((m.messages_delivered / m.messages_sent) * 100) : 0
+  const replyRate = m.messages_delivered ? Math.round((m.replies_received / m.messages_delivered) * 100) : 0
+  const chartColors = ['#2563eb', '#10b981', '#f59e0b', '#f43f5e', '#8b5cf6', '#64748b']
   const cards = [
     { label: 'Businesses Discovered', value: m.businesses_discovered ?? 0 },
     { label: 'Prospects Saved', value: m.prospects_saved ?? 0 },
@@ -31,8 +40,9 @@ export default function AnalyticsPage() {
     { label: 'Replies Received', value: m.replies_received ?? 0 },
     { label: 'Interested Prospects', value: m.interested_prospects ?? 0 },
     { label: 'Converted Clients', value: m.converted_clients ?? 0 },
+    { label: 'Delivery Rate', value: `${deliveryRate}%` },
+    { label: 'Reply Rate', value: `${replyRate}%` },
   ]
-
   const chartData = [
     { stage: 'Discovered', count: m.businesses_discovered ?? 0 },
     { stage: 'Saved', count: m.prospects_saved ?? 0 },
@@ -71,6 +81,77 @@ export default function AnalyticsPage() {
               <Bar dataKey="count" fill="#2563eb" radius={[6, 6, 0, 0]} />
             </BarChart>
           </ResponsiveContainer>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+        <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">Outreach Activity · 14 Days</h2>
+            <p className="text-xs text-slate-500">Compare sent messages with replies recorded each day.</p>
+          </div>
+          <div className="h-72 w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <LineChart data={trendData}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                <XAxis dataKey="date" tick={{ fontSize: 10 }} tickFormatter={(value) => value.slice(5)} />
+                <YAxis allowDecimals={false} tick={{ fontSize: 12 }} />
+                <Tooltip />
+                <Legend />
+                <Line type="monotone" dataKey="sent" name="Sent" stroke="#2563eb" strokeWidth={2} />
+                <Line type="monotone" dataKey="replies" name="Replies" stroke="#10b981" strokeWidth={2} />
+              </LineChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+
+        <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">Reply Sentiment</h2>
+            <p className="text-xs text-slate-500">AI-suggested or manually corrected classifications of inbound replies.</p>
+          </div>
+          <div className="h-72 w-full">
+            {replyClassifications.length ? (
+              <ResponsiveContainer width="100%" height="100%">
+                <PieChart>
+                  <Pie data={replyClassifications} dataKey="count" nameKey="classification" cx="50%" cy="50%" outerRadius={92} label>
+                    {replyClassifications.map((entry, index) => (
+                      <Cell key={entry.classification} fill={chartColors[index % chartColors.length]} />
+                    ))}
+                  </Pie>
+                  <Tooltip />
+                  <Legend />
+                </PieChart>
+              </ResponsiveContainer>
+            ) : (
+              <div className="h-full grid place-items-center text-sm text-slate-500">No replies recorded yet.</div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
+        <div>
+          <h2 className="text-base font-semibold text-slate-900">Campaign Performance</h2>
+          <p className="text-xs text-slate-500">Sent, delivered, and reply counts for each campaign.</p>
+        </div>
+        <div className="h-72 w-full">
+          {campaignData.length ? (
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={campaignData}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                <XAxis dataKey="name" tick={{ fontSize: 11 }} />
+                <YAxis allowDecimals={false} tick={{ fontSize: 12 }} />
+                <Tooltip />
+                <Legend />
+                <Bar dataKey="sent" fill="#2563eb" />
+                <Bar dataKey="delivered" fill="#10b981" />
+                <Bar dataKey="replies" fill="#f59e0b" />
+              </BarChart>
+            </ResponsiveContainer>
+          ) : (
+            <div className="h-full grid place-items-center text-sm text-slate-500">Create a campaign to see its performance.</div>
+          )}
         </div>
       </div>
 

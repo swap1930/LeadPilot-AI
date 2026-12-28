@@ -1,4 +1,5 @@
 import uuid
+from collections import Counter
 from datetime import timedelta
 from typing import Any, Optional
 
@@ -39,6 +40,8 @@ def record_inbound_reply(
     content: str,
     campaign_id: Optional[str] = None,
     provider_message_id: Optional[str] = None,
+    thread_id: Optional[str] = None,
+    subject: Optional[str] = None,
 ) -> dict[str, Any]:
     now = utc_now()
     suggested_class = classify_reply_text(content)
@@ -49,12 +52,14 @@ def record_inbound_reply(
         "prospect_id": prospect["_id"],
         "channel": channel,
         "direction": "inbound",
-        "subject": None,
+        "subject": subject,
         "content": content,
         "status": "reply_received",
         "classification": suggested_class,
         "classification_source": "ai_suggested",
         "provider_message_id": provider_message_id,
+        "thread_id": thread_id,
+        "automation_status": "manual_recorded",
         "sent_at": now,
         "delivered_at": now,
         "created_at": now,
@@ -63,12 +68,17 @@ def record_inbound_reply(
     db.messages.insert_one(msg_doc)
 
     # Update prospect status based on classification
-    if suggested_class == "interested" or suggested_class == "meeting_requested":
+    preserve_exclusion = prospect.get("excluded") or prospect.get("status") in (
+        "excluded",
+        "not_interested",
+        "converted",
+    )
+    if not preserve_exclusion and (suggested_class == "interested" or suggested_class == "meeting_requested"):
         db.prospects.update_one(
             {"_id": prospect["_id"]},
             {"$set": {"status": "interested", "updated_at": now}},
         )
-    elif suggested_class == "not_interested":
+    elif not preserve_exclusion and suggested_class == "not_interested":
         db.prospects.update_one(
             {"_id": prospect["_id"]},
             {"$set": {"status": "not_interested", "updated_at": now}},
@@ -162,6 +172,9 @@ def compute_follow_ups_due(db: Any, user_id: str) -> list[dict[str, Any]]:
                     "business_name": biz.get("name") if biz else "Unknown",
                     "campaign_id": last_outbound.get("campaign_id"),
                     "channel": last_outbound.get("channel", "email"),
+                    "target_contact": get_prospect_target_contact(
+                        db, biz or {}, last_outbound.get("channel", "email")
+                    ),
                     "last_sent_at": sent_at,
                     "due_at": due_at,
                     "wait_days": wait_days,
@@ -218,6 +231,23 @@ def build_analytics_overview(db: Any, user_id: str) -> dict[str, Any]:
             }
         )
 
+    classifications = Counter(m.get("classification", "neutral") for m in inbound)
+    today = utc_now().date()
+    activity_trend = []
+    for offset in range(13, -1, -1):
+        day = today - timedelta(days=offset)
+        day_messages = [
+            m for m in messages
+            if m.get("created_at") and ensure_utc(m["created_at"]).date() == day
+        ]
+        activity_trend.append(
+            {
+                "date": day.isoformat(),
+                "sent": sum(1 for m in day_messages if m.get("direction") == "outbound" and m.get("status") in ("sent", "delivered", "bounced")),
+                "replies": sum(1 for m in day_messages if m.get("direction") == "inbound"),
+            }
+        )
+
     return {
         "metrics": {
             "businesses_discovered": len(discovered_ids),
@@ -234,9 +264,15 @@ def build_analytics_overview(db: Any, user_id: str) -> dict[str, Any]:
             "suppressed_contacts": suppressed,
         },
         "campaign_breakdown": campaign_breakdown,
+        "reply_classifications": [
+            {"classification": label.replace("_", " ").title(), "count": count}
+            for label, count in classifications.most_common()
+        ],
+        "activity_trend": activity_trend,
         "measurement_notes": [
             "All counts reflect recorded system and provider webhook events only.",
             "Sent does not guarantee delivery; delivered counts update only when provider delivery events arrive.",
+            "Email, WhatsApp, and Instagram are opened as user-controlled manual drafts; replies must be entered into Inbox manually.",
             "Open and read rates are intentionally omitted because email/channel tracking pixels are not reliably supported.",
         ],
     }

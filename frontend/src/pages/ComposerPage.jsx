@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { AlertTriangle, CheckCircle2, ChevronDown, Loader2, Send, Sparkles } from 'lucide-react'
+import { CheckCircle2, ChevronDown, Loader2, Send, Sparkles } from 'lucide-react'
 import { api, extractErrorMessage } from '../api/client'
 import { MessageStatusBadge } from '../components/StatusBadge'
+import { openManualOutreach } from '../utils/manualOutreach'
 
 export default function ComposerPage() {
   const [searchParams] = useSearchParams()
@@ -10,7 +11,6 @@ export default function ComposerPage() {
   const initialProspectId = searchParams.get('composeProspect') || ''
   const [campaigns, setCampaigns] = useState([])
   const [prospects, setProspects] = useState([])
-  const [integrations, setIntegrations] = useState([])
   const [selectedCampaign, setSelectedCampaign] = useState(null)
   const [campaignId, setCampaignId] = useState(initialCampaignId)
   const [prospectId, setProspectId] = useState(initialProspectId)
@@ -22,24 +22,22 @@ export default function ComposerPage() {
   const [loading, setLoading] = useState(true)
   const [drafting, setDrafting] = useState(false)
   const [sending, setSending] = useState(false)
+  const [manualSendReady, setManualSendReady] = useState(false)
   const [error, setError] = useState('')
   const [info, setInfo] = useState('')
 
   useEffect(() => {
     const load = async () => {
       try {
-        const [campaignRes, prospectRes, integrationRes] = await Promise.all([
+        const [campaignRes, prospectRes] = await Promise.all([
           api.get('/api/campaigns'),
           api.get('/api/prospects'),
-          api.get('/api/integrations'),
         ])
         setCampaigns(campaignRes.data.campaigns || [])
         setProspects(prospectRes.data.prospects || [])
-        setIntegrations(integrationRes.data.integrations || [])
         if (initialCampaignId) {
           const { data } = await api.get(`/api/campaigns/${initialCampaignId}`)
           setSelectedCampaign(data)
-          setChannel(data.campaign.channel)
           if (!data.prospects.some((member) => member.id === initialProspectId)) {
             setProspectId(data.prospects[0]?.id || '')
           }
@@ -47,6 +45,12 @@ export default function ComposerPage() {
           setProspectId(initialProspectId)
         }
       } catch (err) {
+        if (channel === 'email' && err.response?.status === 502) {
+          setDraftResult((current) => current && ({
+            ...current,
+            message: { ...current.message, status: 'failed' },
+          }))
+        }
         setError(extractErrorMessage(err))
       } finally {
         setLoading(false)
@@ -68,11 +72,17 @@ export default function ComposerPage() {
     try {
       const { data } = await api.get(`/api/campaigns/${nextCampaignId}`)
       setSelectedCampaign(data)
-      setChannel(data.campaign.channel)
       setProspectId(data.prospects[0]?.id || '')
     } catch (err) {
       setError(extractErrorMessage(err))
     }
+  }
+
+  const handleChannelChange = (nextChannel) => {
+    setChannel(nextChannel)
+    setDraftResult(null)
+    setManualSendReady(false)
+    setInfo('')
   }
 
   const availableProspects = selectedCampaign
@@ -83,9 +93,6 @@ export default function ComposerPage() {
     : prospects
 
   const selectedProspect = availableProspects.find((prospect) => prospect.id === prospectId)
-  const activeIntegration = integrations.find((integration) => integration.channel === channel)
-  const isChannelConnected = activeIntegration?.connection_status === 'connected'
-
   const handleGenerateDraft = async () => {
     if (!prospectId) {
       setError(selectedCampaign
@@ -95,6 +102,7 @@ export default function ComposerPage() {
     }
     setError('')
     setInfo('')
+    setManualSendReady(false)
     setDrafting(true)
     try {
       const { data } = await api.post('/api/outreach/draft', {
@@ -126,7 +134,7 @@ export default function ComposerPage() {
       })
       const { data } = await api.post(`/api/outreach/${draftResult.message.id}/approve`)
       setDraftResult((current) => ({ ...current, message: data.message }))
-      setInfo('Message approved. Send it when the channel is connected and ready.')
+      setInfo('Message approved. Send email through the configured SMTP server, or open the social channel draft to send manually.')
     } catch (err) {
       setError(extractErrorMessage(err))
     }
@@ -138,13 +146,48 @@ export default function ComposerPage() {
     setInfo('')
     setSending(true)
     try {
-      const { data } = await api.post(`/api/outreach/${draftResult.message.id}/send`, {})
-      setDraftResult((current) => ({ ...current, message: data.message }))
-      setInfo('Message sent and recorded.')
+      if (channel === 'email') {
+        const { data } = await api.post(`/api/outreach/${draftResult.message.id}/send`)
+        setDraftResult((current) => ({ ...current, message: data.message }))
+        setManualSendReady(false)
+        setInfo('Email submitted to your SMTP server.')
+        return
+      }
+
+      const result = await openManualOutreach(
+        channel,
+        draftResult.eligibility?.target_contact,
+        editSubject,
+        editContent,
+      )
+      if (result.error) setError(result.error)
+      else {
+        setInfo(result.info)
+        setManualSendReady(true)
+      }
     } catch (err) {
+      if (channel === 'email' && err.response?.status === 502) {
+        setDraftResult((current) => current && ({
+          ...current,
+          message: { ...current.message, status: 'failed' },
+        }))
+      }
       setError(extractErrorMessage(err))
     } finally {
       setSending(false)
+    }
+  }
+
+  const handleConfirmManualSend = async () => {
+    if (!draftResult) return
+    setError('')
+    try {
+      const { data } = await api.post(`/api/outreach/${draftResult.message.id}/manual-sent`)
+      setDraftResult((current) => ({ ...current, message: data.message }))
+      setManualSendReady(false)
+      setInfo('Manual send recorded. Replies are not imported automatically; add them in Inbox to keep the conversation together.')
+    } catch (err) {
+      setError(extractErrorMessage(err))
     }
   }
 
@@ -221,9 +264,8 @@ export default function ComposerPage() {
             <div className="relative">
               <select
                 value={channel}
-                onChange={(event) => setChannel(event.target.value)}
+                onChange={(event) => handleChannelChange(event.target.value)}
                 className="w-full appearance-none rounded-xl border border-slate-300 bg-white py-2.5 pl-3 pr-10 text-sm font-normal disabled:bg-slate-50 disabled:text-slate-500"
-                disabled={Boolean(selectedCampaign)}
               >
                 <option value="email">Email</option>
                 <option value="whatsapp">WhatsApp</option>
@@ -251,16 +293,6 @@ export default function ComposerPage() {
         </button>
       </section>
 
-      {selectedProspect && !isChannelConnected && (
-        <div className="flex items-start gap-2.5 rounded-2xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
-          <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
-          <div>
-            <div className="font-semibold">{channel.toUpperCase()} channel is not connected</div>
-            <p className="mt-0.5 text-xs">You can draft and approve messages. Connect an authorized account in Settings before sending.</p>
-          </div>
-        </div>
-      )}
-
       {draftResult && (
         <section className="rounded-2xl border border-slate-200 bg-white p-5 space-y-3">
           <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -275,15 +307,17 @@ export default function ComposerPage() {
             <input
               value={editSubject}
               onChange={(event) => setEditSubject(event.target.value)}
+              disabled={draftResult.message.status === 'approved'}
               placeholder="Email subject"
-              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm font-medium"
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm font-medium disabled:bg-slate-50"
             />
           )}
           <textarea
             rows={8}
             value={editContent}
             onChange={(event) => setEditContent(event.target.value)}
-            className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm leading-relaxed"
+            disabled={draftResult.message.status === 'approved'}
+            className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm leading-relaxed disabled:bg-slate-50"
           />
           <div className="flex flex-wrap gap-2">
             <button
@@ -297,11 +331,20 @@ export default function ComposerPage() {
             <button
               type="button"
               onClick={handleSend}
-              disabled={draftResult.message.status !== 'approved' || sending}
+              disabled={draftResult.message.status !== 'approved' || sending || !draftResult.eligibility?.eligible}
               className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-40"
             >
-              <Send className="h-4 w-4" /> {sending ? 'Sending...' : 'Send approved message'}
+              <Send className="h-4 w-4" /> {sending ? (channel === 'email' ? 'Sending...' : 'Opening...') : channel === 'email' ? 'Send email' : `Open ${channel === 'whatsapp' ? 'WhatsApp' : 'Instagram'} draft`}
             </button>
+            {channel !== 'email' && manualSendReady && draftResult.message.status === 'approved' && (
+              <button
+                type="button"
+                onClick={handleConfirmManualSend}
+                className="rounded-xl border border-emerald-300 px-4 py-2 text-sm font-medium text-emerald-800 hover:bg-emerald-50"
+              >
+                I sent it
+              </button>
+            )}
           </div>
         </section>
       )}

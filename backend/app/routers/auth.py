@@ -108,7 +108,7 @@ def request_password_reset(payload: PasswordResetRequest) -> dict[str, Any]:
     save_local_snapshot()
     # In local dev without an outbound transactional email server configured, return confirmation note
     return {
-        "message": "Password reset token generated. Configure SMTP/email delivery in production to email reset links.",
+        "message": "Password reset token generated. Production email delivery must be configured to send reset links.",
         "dev_reset_token": reset_token,
     }
 
@@ -141,6 +141,7 @@ def update_profile(
     db = get_db()
     updates: dict[str, Any] = {"updated_at": utc_now()}
     settings_obj = dict(current_user.get("settings") or {})
+    settings_obj.pop("auto_reply_enabled", None)
 
     if payload.name is not None:
         updates["name"] = payload.name.strip()
@@ -152,6 +153,10 @@ def update_profile(
         settings_obj["default_no_response_days"] = payload.default_no_response_days
     if payload.ai_provider is not None:
         settings_obj["ai_provider"] = payload.ai_provider
+    if payload.whatsapp_number is not None:
+        settings_obj["whatsapp_number"] = payload.whatsapp_number.strip()
+    if payload.instagram_username is not None:
+        settings_obj["instagram_username"] = payload.instagram_username.strip().lstrip("@")
 
     updates["settings"] = settings_obj
     db.users.update_one({"_id": current_user["_id"]}, {"$set": updates})

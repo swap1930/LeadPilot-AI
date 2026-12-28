@@ -8,9 +8,9 @@
 - **Honest Data & Trust Labelling**: Distinguishes `Website found`, `No website found (checked)`, `Website not checked`, and `Check failed`. Public emails, social links, and explicit WhatsApp links (`wa.me` / `api.whatsapp.com`) are extracted via DDGS + HTTPX + BeautifulSoup without fabricating contacts or assuming generic phone numbers are WhatsApp-enabled.
 - **Business Details & Research (`/businesses/:id`)**: Shows contact points with verification badges, sources, timestamps, manual contact correction, source evidence log, and an evidence-backed AI research summary.
 - **Prospects & Suppression (`/prospects`)**: Save businesses to your isolated account, add notes/tags, inspect channel eligibility, or exclude contacts (automatically hashed into `suppression_list`).
-- **Campaigns & Human-Approved Outreach (`/campaigns`)**: Create campaigns, generate personalized drafts via Hugging Face Inference API (with grounded template fallback), edit text, explicitly **Approve**, and send via authorized Gmail API OAuth2 or SMTP—never sending without approval or simulating fake sends.
+- **Campaigns & Human-Approved Outreach (`/campaigns`)**: Create campaigns, generate personalized drafts via Hugging Face Inference API (with grounded template fallback), edit and approve them, then send email through configured SMTP or open WhatsApp Click to Chat / Instagram profile links for manual sending.
 - **Inbox, Follow-ups & Real-Event Analytics (`/inbox`, `/follow-ups`, `/analytics`)**: Record and classify replies (with manual correction and automatic opt-out suppression), evaluate follow-ups due after a configurable no-response waiting window (APScheduler worker + API), and chart real collected events with Recharts.
-- **Settings & Privacy (`/settings`)**: Configure sender defaults, connect/disconnect Gmail OAuth or SMTP, inspect WhatsApp/Instagram setup requirements, export user data as JSON, or delete your account.
+- **Settings & Privacy (`/settings`)**: Configure profile and contact details, service defaults, export user data as JSON, or delete your account. Email and social message links require no channel login in LeadPilot; incoming replies must be added manually in Inbox.
 
 ---
 
@@ -33,6 +33,8 @@ Run backend automated tests:
 cd backend
 .venv\Scripts\python.exe -m pytest -v
 ```
+
+To send email directly from Composer, set `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, and `SMTP_FROM_EMAIL` in `backend/.env`. Use either implicit TLS (`SMTP_USE_SSL=true`, `SMTP_USE_STARTTLS=false`, commonly port 465) or STARTTLS (`SMTP_USE_SSL=false`, `SMTP_USE_STARTTLS=true`, commonly port 587); never enable both. Email requires draft approval and is sent only to the prospect's saved email address. WhatsApp and Instagram continue to open manual-send flows.
 
 ### 2. Frontend (React + Vite + Tailwind)
 

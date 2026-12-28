@@ -202,6 +202,6 @@ def classify_reply_text(content: str) -> str:
         return "not_interested"
     if any(k in text for k in ("schedule", "call", "meeting", "calendar", "zoom", "meet on", "tuesday", "wednesday", "thursday", "friday", "monday")):
         return "meeting_requested"
-    if any(k in text for k in ("interested", "tell me more", "send details", "pricing", "quote", "yes", "sounds good", "let's talk")):
+    if any(k in text for k in ("interested", "tell me more", "send details", "send info", "share details", "more information", "pricing", "quote", "yes", "sounds good", "let's talk")):
         return "interested"
     return "neutral"

@@ -1,16 +1,13 @@
-import hashlib
-import hmac
-import json
 from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app.config import get_settings
 from app.db import get_db, reset_db_for_tests
 from app.main import create_app
 from app.security import utc_now
+from app.services.email_service import SMTPNotConfiguredError
 from app.services.enrichment_service import extract_contacts_from_html
 
 
@@ -317,79 +314,68 @@ def test_outreach_approval_gate_suppression_duplicate_and_webhook(client: TestCl
     msg_id = draft_resp.json()["message"]["id"]
     assert draft_resp.json()["message"]["status"] == "awaiting_approval"
     assert "Bistro Nine" in draft_resp.json()["message"]["content"]
+    inbox_ids = [message["id"] for message in client.get("/api/inbox", headers=headers).json()["messages"]]
+    assert msg_id not in inbox_ids
     assert client.get("/api/campaigns", headers=headers).json()["campaigns"][0]["awaiting_approval_count"] == 1
 
-    # Attempting to send before approval MUST fail
+    whatsapp_draft = client.post(
+        "/api/outreach/draft",
+        json={"prospect_id": pros_id, "channel": "whatsapp", "use_ai": False},
+        headers=headers,
+    )
+    assert whatsapp_draft.status_code == 201
+    assert whatsapp_draft.json()["eligibility"]["eligible"] is True
+    assert whatsapp_draft.json()["eligibility"]["target_contact"] == "+91 20 8888 9999"
+
+    # Sending requires approval and SMTP configuration.
     unapproved_send = client.post(f"/api/outreach/{msg_id}/send", json={}, headers=headers)
     assert unapproved_send.status_code == 400
-    assert "approval" in unapproved_send.json()["detail"].lower()
 
     # Approve message
     approve_resp = client.post(f"/api/outreach/{msg_id}/approve", headers=headers)
     assert approve_resp.status_code == 200
     assert approve_resp.json()["message"]["status"] == "approved"
 
-    # Attempting to send without connected email channel MUST fail honestly
-    disconnected_send = client.post(f"/api/outreach/{msg_id}/send", json={}, headers=headers)
-    assert disconnected_send.status_code == 400
-    assert "not connected" in disconnected_send.json()["detail"].lower()
+    with patch(
+        "app.routers.campaigns_outreach.ensure_smtp_configured",
+        side_effect=SMTPNotConfiguredError("SMTP settings missing."),
+    ):
+        not_configured = client.post(f"/api/outreach/{msg_id}/send", headers=headers)
+    assert not_configured.status_code == 503
 
-    # Connect Gmail OAuth (mocked token) and mock Gmail API HTTP send
-    conn_resp = client.post(
-        "/api/integrations/email/connect",
-        json={"provider": "gmail_oauth", "account_email": "founder@agency.com", "access_token": "tok_test_123"},
+    with patch("app.routers.campaigns_outreach.ensure_smtp_configured"), patch(
+        "app.routers.campaigns_outreach.send_email",
+        return_value="<message-id@example.com>",
+    ) as smtp_send:
+        sent = client.post(f"/api/outreach/{msg_id}/send", headers=headers)
+    assert sent.status_code == 200
+    assert sent.json()["message"]["status"] == "sent"
+    assert sent.json()["message"]["email_message_id"] == "<message-id@example.com>"
+    smtp_send.assert_called_once()
+    inbox_ids = [message["id"] for message in client.get("/api/inbox", headers=headers).json()["messages"]]
+    assert msg_id in inbox_ids
+
+    # Duplicate campaign draft is blocked after the user confirms the first send.
+    draft2 = client.post(
+        "/api/outreach/draft",
+        json={"campaign_id": camp_id, "prospect_id": pros_id, "channel": "email", "use_ai": False},
         headers=headers,
     )
-    assert conn_resp.status_code == 200
-
-    with patch("app.services.outreach_service._send_via_gmail_api", new=AsyncMock(return_value="gmail_msg_001")):
-        sent_resp = client.post(
-            f"/api/outreach/{msg_id}/send",
-            json={"idempotency_key": "idem_unique_1"},
-            headers=headers,
-        )
-        assert sent_resp.status_code == 200, sent_resp.text
-        assert sent_resp.json()["message"]["status"] == "sent"
-        assert sent_resp.json()["message"]["provider_message_id"] == "gmail_msg_001"
-
-        # Duplicate campaign draft + send for same prospect must be blocked by eligibility check
-        draft2 = client.post(
-            "/api/outreach/draft",
-            json={"campaign_id": camp_id, "prospect_id": pros_id, "channel": "email", "use_ai": False},
-            headers=headers,
-        )
-        assert draft2.json()["eligibility"]["eligible"] is False
-        msg2_id = draft2.json()["message"]["id"]
-        client.post(f"/api/outreach/{msg2_id}/approve", headers=headers)
-        dup_send = client.post(f"/api/outreach/{msg2_id}/send", json={}, headers=headers)
-        assert dup_send.status_code == 400
-
-    # Signed webhook updates delivery status and rejects bad signature
-    settings = get_settings()
-    wh_payload = json.dumps(
-        {
-            "event_id": "evt_deliv_1",
-            "provider_message_id": "gmail_msg_001",
-            "event_type": "delivered",
-        }
-    ).encode("utf-8")
-    sig = hmac.new(settings.WEBHOOK_SECRET.encode("utf-8"), wh_payload, hashlib.sha256).hexdigest()
-
-    bad_wh = client.post("/api/webhooks/gmail", content=wh_payload, headers={"X-Webhook-Signature": "bad"})
-    assert bad_wh.status_code == 401
-
-    good_wh = client.post(
-        "/api/webhooks/gmail",
-        content=wh_payload,
-        headers={"X-Webhook-Signature": f"sha256={sig}", "Content-Type": "application/json"},
-    )
-    assert good_wh.status_code == 200
-    assert good_wh.json()["status"] == "processed"
+    assert draft2.json()["eligibility"]["eligible"] is False
+    msg2_id = draft2.json()["message"]["id"]
+    approved_draft = client.post(f"/api/outreach/{msg2_id}/approve", headers=headers)
+    assert approved_draft.status_code == 200
+    inbox_ids = [message["id"] for message in client.get("/api/inbox", headers=headers).json()["messages"]]
+    assert msg2_id not in inbox_ids
+    with patch("app.routers.campaigns_outreach.ensure_smtp_configured"):
+        assert client.post(f"/api/outreach/{msg2_id}/send", headers=headers).status_code == 400
 
     # Analytics reflects exact real event counts
     analytics = client.get("/api/analytics/overview", headers=headers).json()
+    assert len(analytics["activity_trend"]) == 14
+    assert "reply_classifications" in analytics
     assert analytics["metrics"]["messages_sent"] == 1
-    assert analytics["metrics"]["messages_delivered"] == 1
+    assert analytics["metrics"]["messages_delivered"] == 0
     assert analytics["metrics"]["prospects_saved"] == 1
 
     # Opt-out reply automatically suppresses future outreach
@@ -409,11 +395,51 @@ def test_outreach_approval_gate_suppression_duplicate_and_webhook(client: TestCl
     assert pros_after["channel_eligibility"]["email"]["eligible"] is False
 
     reply_id = reply_resp.json()["message"]["id"]
+    inbox_ids = [m["id"] for m in client.get("/api/inbox", headers=headers).json()["messages"]]
+    assert reply_id in inbox_ids
+    assert msg_id in inbox_ids
     delete_resp = client.delete(f"/api/messages/{reply_id}", headers=headers)
     assert delete_resp.status_code == 200
     assert delete_resp.json()["status"] == "deleted"
     inbox_ids = [m["id"] for m in client.get("/api/inbox", headers=headers).json()["messages"]]
     assert reply_id not in inbox_ids
+    assert msg_id in inbox_ids
+
+
+def test_manual_send_confirmation_records_approved_outreach(client: TestClient):
+    headers = _signup_and_headers(client, "manual-send@example.com", "Manual Sender")
+    db = get_db()
+    db.businesses.insert_one(
+        {
+            "_id": "biz_manual_send",
+            "name": "Manual Send Cafe",
+            "category": "Cafe",
+            "phone": "+14155550123",
+        }
+    )
+    prospect_id = client.post(
+        "/api/prospects",
+        json={"business_id": "biz_manual_send"},
+        headers=headers,
+    ).json()["prospect"]["id"]
+    db.messages.insert_one(
+        {
+            "_id": "msg_manual_send",
+            "user_id": db.users.find_one({"email": "manual-send@example.com"})["_id"],
+            "prospect_id": prospect_id,
+            "channel": "whatsapp",
+            "direction": "outbound",
+            "status": "approved",
+            "content": "Hello",
+            "created_at": utc_now(),
+        }
+    )
+
+    response = client.post("/api/outreach/msg_manual_send/manual-sent", headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json()["message"]["status"] == "sent"
+    assert response.json()["message"]["manual_send_confirmed"] is True
+    assert client.post("/api/outreach/msg_manual_send/manual-sent", headers=headers).status_code == 200
 
 
 def test_follow_up_waiting_period(client: TestClient):

@@ -13,6 +13,11 @@ const CLASSIFICATIONS = [
   'converted',
 ]
 
+function getTimestamp(value) {
+  const timestamp = Date.parse(value || '')
+  return Number.isNaN(timestamp) ? 0 : timestamp
+}
+
 export default function InboxPage() {
   const [messages, setMessages] = useState([])
   const [prospects, setProspects] = useState([])
@@ -23,20 +28,19 @@ export default function InboxPage() {
   const [messageToDelete, setMessageToDelete] = useState(null)
   const [deleting, setDeleting] = useState(false)
   const [notice, setNotice] = useState('')
-
-  // Log reply form
   const [replyProspectId, setReplyProspectId] = useState('')
+  const [replyChannel, setReplyChannel] = useState('email')
   const [replyContent, setReplyContent] = useState('')
 
   const load = async () => {
     setLoading(true)
     try {
-      const [inRes, pRes] = await Promise.all([
-        api.get('/api/inbox', { params: { classification: filterClass } }),
+      const [inboxResponse, prospectResponse] = await Promise.all([
+        api.get('/api/inbox'),
         api.get('/api/prospects'),
       ])
-      setMessages(inRes.data.messages || [])
-      setProspects(pRes.data.prospects || [])
+      setMessages(inboxResponse.data.messages || [])
+      setProspects(prospectResponse.data.prospects || [])
     } catch (err) {
       setError(extractErrorMessage(err))
     } finally {
@@ -46,18 +50,20 @@ export default function InboxPage() {
 
   useEffect(() => {
     load()
-  }, [filterClass])
+  }, [])
 
-  const handleRecordReply = async (e) => {
-    e.preventDefault()
+  const handleRecordReply = async (event) => {
+    event.preventDefault()
     setError('')
     try {
       await api.post('/api/inbox/record-reply', {
         prospect_id: replyProspectId,
-        channel: 'email',
+        channel: replyChannel,
         content: replyContent,
       })
       setReplyContent('')
+      setNotice('Reply added to the conversation.')
+      setTimeout(() => setNotice(''), 3500)
       await load()
     } catch (err) {
       setError(extractErrorMessage(err))
@@ -91,6 +97,20 @@ export default function InboxPage() {
     }
   }
 
+  const grouped = messages.reduce((groups, message) => {
+    const key = `${message.prospect_id}:${message.channel}:${message.thread_id || 'conversation'}`
+    if (!groups[key]) groups[key] = []
+    groups[key].push(message)
+    return groups
+  }, {})
+  const conversations = Object.entries(grouped)
+    .map(([id, items]) => ({
+      id,
+      messages: items.sort((a, b) => getTimestamp(a.created_at) - getTimestamp(b.created_at)),
+    }))
+    .filter((conversation) => filterClass === 'all' || conversation.messages.some((message) => message.classification === filterClass))
+    .sort((a, b) => getTimestamp(b.messages[b.messages.length - 1]?.created_at) - getTimestamp(a.messages[a.messages.length - 1]?.created_at))
+
   return (
     <div className="space-y-6">
       <ConfirmDialog
@@ -106,133 +126,138 @@ export default function InboxPage() {
         <div>
           <h1 className="text-xl font-bold text-slate-900">Inbox & Replies</h1>
           <p className="text-sm text-slate-600">
-            Track outbound messages and incoming replies. AI reply labels are suggestions and can be corrected manually.
+            Review sent messages and received replies. Approved drafts appear only after you confirm they were sent.
           </p>
         </div>
-        <select
-          value={filterClass}
-          onChange={(e) => setFilterClass(e.target.value)}
-          className="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
-        >
-          <option value="all">All messages</option>
-          {CLASSIFICATIONS.map((c) => (
-            <option key={c} value={c}>
-              {c.replaceAll('_', ' ')}
-            </option>
-          ))}
-        </select>
+        <div className="flex items-center gap-2">
+          <select
+            value={filterClass}
+            onChange={(event) => setFilterClass(event.target.value)}
+            className="px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
+          >
+            <option value="all">All conversations</option>
+            {CLASSIFICATIONS.map((classification) => (
+              <option key={classification} value={classification}>
+                {classification.replaceAll('_', ' ')}
+              </option>
+            ))}
+          </select>
+        </div>
       </div>
 
       {error && <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-sm text-rose-700">{error}</div>}
       {notice && <div role="status" className="fixed bottom-5 right-5 z-40 rounded-xl bg-slate-900 px-4 py-2.5 text-sm text-white shadow-lg">{notice}</div>}
 
-      {/* Log incoming reply manually */}
-      <form onSubmit={handleRecordReply} className="bg-white border border-slate-200 rounded-2xl p-4 grid grid-cols-1 md:grid-cols-12 gap-3">
+      <form onSubmit={handleRecordReply} className="grid grid-cols-1 gap-3 rounded-2xl border border-slate-200 bg-white p-4 md:grid-cols-12">
         <select
           required
           value={replyProspectId}
-          onChange={(e) => setReplyProspectId(e.target.value)}
-          className="md:col-span-4 px-3 py-2 rounded-xl border border-slate-300 text-sm bg-white"
+          onChange={(event) => setReplyProspectId(event.target.value)}
+          className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm md:col-span-4"
         >
-          <option value="">Log an incoming reply for prospect...</option>
-          {prospects.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.business?.name}
-            </option>
+          <option value="">Choose business for reply...</option>
+          {prospects.map((prospect) => (
+            <option key={prospect.id} value={prospect.id}>{prospect.business?.name || 'Unknown business'}</option>
           ))}
         </select>
+        <select
+          value={replyChannel}
+          onChange={(event) => setReplyChannel(event.target.value)}
+          className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm md:col-span-2"
+        >
+          <option value="email">Email</option>
+          <option value="whatsapp">WhatsApp</option>
+          <option value="instagram">Instagram</option>
+        </select>
         <input
-          type="text"
           required
           value={replyContent}
-          onChange={(e) => setReplyContent(e.target.value)}
-          placeholder="Paste received reply text (auto-classified with opt-out detection)..."
-          className="md:col-span-6 px-3 py-2 rounded-xl border border-slate-300 text-sm"
+          onChange={(event) => setReplyContent(event.target.value)}
+          placeholder="Paste the reply you received..."
+          className="rounded-xl border border-slate-300 px-3 py-2 text-sm md:col-span-4"
         />
-        <button type="submit" className="md:col-span-2 px-4 py-2 rounded-xl bg-slate-900 text-white text-sm font-medium">
-          Record Reply
+        <button type="submit" className="rounded-xl bg-slate-900 px-4 py-2 text-sm font-medium text-white md:col-span-2">
+          Add reply
         </button>
       </form>
 
       {loading ? (
         <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center text-sm text-slate-500">Loading inbox...</div>
-      ) : messages.length === 0 ? (
+      ) : conversations.length === 0 ? (
         <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center text-sm text-slate-500">
-          No messages or replies yet.
+          No conversations found. After sending a draft, add a received reply above to keep the conversation together.
         </div>
       ) : (
         <div className="space-y-3">
-          {messages.map((m) => {
-            const expanded = expandedId === m.id
-            const preview = m.content?.replace(/\s+/g, ' ').slice(0, 80)
-
+          {conversations.map((conversation) => {
+            const latest = conversation.messages[conversation.messages.length - 1]
+            const expanded = expandedId === conversation.id
+            const preview = latest.content?.replace(/\s+/g, ' ').slice(0, 100)
             return (
-              <div
-                key={m.id}
-                role="button"
-                tabIndex={0}
-                aria-expanded={expanded}
-                onClick={() => setExpandedId(expanded ? null : m.id)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault()
-                    setExpandedId(expanded ? null : m.id)
-                  }
-                }}
-                className="bg-white border border-slate-200 rounded-2xl p-5 space-y-2 cursor-pointer hover:border-slate-300"
-              >
+              <section key={conversation.id} className="bg-white border border-slate-200 rounded-2xl p-5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="min-w-0">
-                    <span className="font-semibold text-sm text-slate-900">{m.business_name}</span>
-                    <span className="ml-2 text-xs text-slate-500 capitalize">
-                      {m.direction} · {m.channel}
+                    <span className="font-semibold text-sm text-slate-900">{latest.business_name}</span>
+                    <span className="ml-2 text-xs capitalize text-slate-500">
+                      {conversation.messages.length} messages · {latest.channel} · {latest.created_at ? new Date(latest.created_at).toLocaleString() : 'Time unavailable'}
                     </span>
                   </div>
                   <div className="flex items-center gap-2">
-                    {expanded && <MessageStatusBadge status={m.status} />}
                     <button
                       type="button"
-                      title="Delete message"
-                      aria-label={`Delete message from ${m.business_name}`}
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        setMessageToDelete(m)
-                      }}
-                      className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                      aria-expanded={expanded}
+                      aria-label={`${expanded ? 'Collapse' : 'Expand'} conversation with ${latest.business_name}`}
+                      onClick={() => setExpandedId(expanded ? null : conversation.id)}
+                      className="inline-flex items-center gap-2 rounded-lg px-2 py-1 text-xs text-slate-600 hover:bg-slate-50"
                     >
-                      <Trash2 className="w-4 h-4" />
+                      {preview}{latest.content?.length > 100 ? '…' : ''}
+                      <ChevronDown className={`h-4 w-4 transition-transform ${expanded ? 'rotate-180' : ''}`} />
                     </button>
-                    <ChevronDown className={`w-4 h-4 text-slate-400 transition-transform ${expanded ? 'rotate-180' : ''}`} />
                   </div>
                 </div>
-
-                {m.subject && <div className="text-xs font-medium text-slate-800">{m.subject}</div>}
-                <p className="text-sm text-slate-600">
-                  {expanded ? null : `${preview}${m.content?.length > 80 ? '...' : ''}`}
-                </p>
-
                 {expanded && (
-                  <div className="pt-3 border-t border-slate-100 space-y-3" onClick={(e) => e.stopPropagation()}>
-                    {m.direction === 'inbound' && (
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs text-slate-500">Reply classification:</span>
-                        <select
-                          value={m.classification || 'neutral'}
-                          onChange={(e) => handleReclassify(m.id, e.target.value)}
-                          className="px-2.5 py-1 rounded-lg border border-slate-300 text-xs bg-white"
-                        >
-                          {CLASSIFICATIONS.map((c) => (
-                            <option key={c} value={c}>
-                              {c.replaceAll('_', ' ')}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    )}
-                    <p className="text-sm text-slate-700 whitespace-pre-line">{m.content}</p>
+                  <div className="space-y-3 border-t border-slate-100 pt-3">
+                    {conversation.messages.map((m) => (
+                      <article key={m.id} className={`rounded-xl p-3 ${m.direction === 'inbound' ? 'bg-blue-50' : 'bg-slate-50'}`}>
+                        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 text-xs font-medium text-slate-700">
+                            <span>{m.direction === 'inbound' ? 'Client' : 'You'}</span>
+                            <span>·</span><span>{m.created_at ? new Date(m.created_at).toLocaleString() : ''}</span>
+                            <MessageStatusBadge status={m.status} />
+                          </div>
+                          <div className="flex items-center gap-2">
+                            {m.direction === 'inbound' && (
+                              <select
+                                aria-label="Reply classification"
+                                value={m.classification || 'neutral'}
+                                onChange={(event) => handleReclassify(m.id, event.target.value)}
+                                className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
+                              >
+                                {CLASSIFICATIONS.map((classification) => (
+                                  <option key={classification} value={classification}>
+                                    {classification.replaceAll('_', ' ')}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                            <button
+                              type="button"
+                              title="Delete message"
+                              aria-label={`Delete message from ${m.business_name}`}
+                              onClick={() => setMessageToDelete(m)}
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </div>
+                        {m.subject && <div className="mb-1 text-xs font-medium text-slate-800">{m.subject}</div>}
+                        <p className="whitespace-pre-line text-sm text-slate-700">{m.content}</p>
+                      </article>
+                    ))}
                   </div>
                 )}
-              </div>
+              </section>
             )
           })}
         </div>

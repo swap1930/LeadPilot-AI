@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Clock, CheckCircle2, Send } from 'lucide-react'
 import { api, extractErrorMessage } from '../api/client'
 import { MessageStatusBadge } from '../components/StatusBadge'
+import { openManualOutreach } from '../utils/manualOutreach'
 
 export default function FollowUpsPage() {
   const [due, setDue] = useState([])
@@ -9,6 +10,7 @@ export default function FollowUpsPage() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [info, setInfo] = useState('')
+  const [openedDraftIds, setOpenedDraftIds] = useState([])
 
   const load = async () => {
     setLoading(true)
@@ -60,11 +62,31 @@ export default function FollowUpsPage() {
     }
   }
 
-  const handleSend = async (id) => {
+  const handleSend = async (draft) => {
     setError('')
     try {
-      await api.post(`/api/outreach/${id}/send`, {})
-      setInfo('Follow-up sent and logged.')
+      const result = await openManualOutreach(
+        draft.channel,
+        draft.target_contact,
+        draft.subject,
+        draft.content,
+      )
+      if (result.error) setError(result.error)
+      else {
+        setInfo(result.info)
+        setOpenedDraftIds((current) => current.includes(draft.id) ? current : [...current, draft.id])
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not open the selected channel.')
+    }
+  }
+
+  const handleConfirmManualSend = async (draft) => {
+    setError('')
+    try {
+      await api.post(`/api/outreach/${draft.id}/manual-sent`)
+      setInfo('Manual send recorded. Replies are not imported automatically; add them in Inbox to keep the conversation together.')
+      setOpenedDraftIds((current) => current.filter((id) => id !== draft.id))
       await load()
     } catch (err) {
       setError(extractErrorMessage(err))
@@ -76,7 +98,7 @@ export default function FollowUpsPage() {
       <div>
         <h1 className="text-xl font-bold text-slate-900">Follow-up Queue</h1>
         <p className="text-sm text-slate-600">
-          Prospects appear here only after your configured waiting period passes without a reply.
+          Follow-ups help you re-contact prospects who have not replied after your waiting period. Draft and review a polite reminder here; any incoming reply removes that prospect from the due queue.
         </p>
       </div>
 
@@ -144,12 +166,20 @@ export default function FollowUpsPage() {
                     </button>
                   )}
                   <button
-                    onClick={() => handleSend(d.id)}
-                    disabled={d.status !== 'approved'}
+                    onClick={() => handleSend(d)}
+                    disabled={d.status !== 'approved' || !d.target_contact}
                     className="px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-medium disabled:opacity-40 inline-flex items-center gap-1"
                   >
-                    <Send className="w-3.5 h-3.5" /> Send
+                    <Send className="w-3.5 h-3.5" /> Open {d.channel === 'whatsapp' ? 'WhatsApp' : d.channel === 'instagram' ? 'Instagram' : 'email'} draft
                   </button>
+                  {d.status === 'approved' && openedDraftIds.includes(d.id) && (
+                    <button
+                      onClick={() => handleConfirmManualSend(d)}
+                      className="px-3 py-1.5 rounded-lg border border-emerald-300 text-emerald-800 text-xs font-medium hover:bg-emerald-50"
+                    >
+                      I sent it
+                    </button>
+                  )}
                 </div>
               </div>
             ))}

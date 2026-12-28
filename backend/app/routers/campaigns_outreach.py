@@ -3,17 +3,23 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
+from app.config import get_settings
 from app.db import get_db, save_local_snapshot
 from app.schemas import (
     CampaignAddProspectsRequest,
     CampaignCreateRequest,
     OutreachDraftRequest,
-    OutreachSendRequest,
     OutreachUpdateDraftRequest,
 )
 from app.security import get_current_user, utc_now
 from app.services.ai_service import generate_outreach_draft
-from app.services.outreach_service import check_outreach_eligibility, execute_send_message
+from app.services.email_service import (
+    SMTPDeliveryError,
+    SMTPNotConfiguredError,
+    ensure_smtp_configured,
+    send_email,
+)
+from app.services.outreach_service import check_outreach_eligibility
 from app.services.tracking_service import record_activity
 
 router = APIRouter(tags=["Campaigns & Outreach"])
@@ -390,20 +396,169 @@ def approve_outreach_message(
 
 
 @router.post("/api/outreach/{message_id}/send")
-async def send_outreach_message(
+def send_outreach_message(
     message_id: str,
-    payload: OutreachSendRequest = OutreachSendRequest(),
     current_user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
     db = get_db()
-    msg = db.messages.find_one({"_id": message_id, "user_id": current_user["_id"]})
+    user_id = current_user["_id"]
+    msg = db.messages.find_one({"_id": message_id, "user_id": user_id})
     if not msg:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found")
+    if msg.get("direction") != "outbound" or msg.get("channel") != "email":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="SMTP sending is only available for outbound email messages.")
+    if msg.get("status") in ("sent", "delivered"):
+        return {"message": {**msg, "id": msg["_id"]}}
+    if msg.get("status") == "sending":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This email is already being sent.")
+    if msg.get("status") != "approved":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Approve this email draft before sending.")
 
-    sent_msg = await execute_send_message(
+    try:
+        ensure_smtp_configured(get_settings())
+    except SMTPNotConfiguredError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+
+    prospect = db.prospects.find_one({"_id": msg["prospect_id"], "user_id": user_id})
+    business = db.businesses.find_one({"_id": prospect["business_id"]}) if prospect else None
+    if not prospect or not business:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Prospect or business record not found.")
+
+    eligible, reasons, target = check_outreach_eligibility(
         db,
-        user=current_user,
-        message_doc=msg,
-        idempotency_key=payload.idempotency_key or msg.get("idempotency_key"),
+        user_id=user_id,
+        prospect=prospect,
+        business=business,
+        channel="email",
+        campaign_id=msg.get("campaign_id"),
     )
-    return {"message": {**sent_msg, "id": sent_msg["_id"]}}
+    if not eligible:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="; ".join(reasons))
+    if not target:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No email address is available for this prospect.")
+
+    started_at = utc_now()
+    claim = db.messages.update_one(
+        {"_id": message_id, "user_id": user_id, "direction": "outbound", "channel": "email", "status": "approved"},
+        {"$set": {"status": "sending", "send_started_at": started_at, "updated_at": started_at}},
+    )
+    if claim.modified_count != 1:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This email is already being sent or its status changed.")
+
+    try:
+        email_message_id = send_email(
+            to_email=target,
+            subject=msg.get("subject") or "",
+            content=msg.get("content") or "",
+            settings=get_settings(),
+        )
+    except SMTPDeliveryError as exc:
+        now = utc_now()
+        db.messages.update_one(
+            {"_id": message_id, "user_id": user_id, "status": "sending"},
+            {"$set": {"status": "failed", "error_reason": str(exc), "updated_at": now}},
+        )
+        save_local_snapshot()
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    now = utc_now()
+    sent_update = db.messages.update_one(
+        {"_id": message_id, "user_id": user_id, "status": "sending"},
+        {
+            "$set": {
+                "status": "sent",
+                "email_message_id": email_message_id,
+                "sent_at": now,
+                "updated_at": now,
+            },
+            "$unset": {"error_reason": ""},
+        },
+    )
+    if sent_update.modified_count != 1:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The email was sent, but its message record could not be updated. Check Inbox before retrying.",
+        )
+    if prospect.get("status") in ("new", "relevant"):
+        db.prospects.update_one(
+            {"_id": prospect["_id"], "user_id": user_id},
+            {"$set": {"status": "contacted", "updated_at": now}},
+        )
+    if msg.get("campaign_id"):
+        db.campaign_prospects.update_one(
+            {"campaign_id": msg["campaign_id"], "prospect_id": msg["prospect_id"], "user_id": user_id},
+            {"$set": {"status": "sent", "updated_at": now}},
+        )
+    record_activity(
+        db,
+        user_id=user_id,
+        prospect_id=msg["prospect_id"],
+        campaign_id=msg.get("campaign_id"),
+        activity_type="email_message_sent",
+        details={"message_id": message_id, "channel": "email"},
+    )
+    save_local_snapshot()
+    updated = db.messages.find_one({"_id": message_id, "user_id": user_id})
+    return {"message": {**updated, "id": updated["_id"]}}
+
+
+@router.post("/api/outreach/{message_id}/manual-sent")
+def confirm_manual_outreach_sent(
+    message_id: str,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    db = get_db()
+    user_id = current_user["_id"]
+    msg = db.messages.find_one({"_id": message_id, "user_id": user_id})
+    if not msg:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found")
+    if msg.get("manual_send_confirmed"):
+        return {"message": {**msg, "id": msg["_id"]}}
+    if msg.get("status") != "approved" or msg.get("direction") != "outbound":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Only approved outbound drafts can be confirmed as manually sent.")
+    if msg.get("channel") not in ("whatsapp", "instagram"):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Email messages must be sent through the SMTP send action.")
+
+    prospect = db.prospects.find_one({"_id": msg["prospect_id"], "user_id": user_id})
+    business = db.businesses.find_one({"_id": prospect["business_id"]}) if prospect else None
+    if not prospect or not business:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Prospect or business record not found.")
+    eligible, reasons, _ = check_outreach_eligibility(
+        db,
+        user_id=user_id,
+        prospect=prospect,
+        business=business,
+        channel=msg["channel"],
+        campaign_id=msg.get("campaign_id"),
+    )
+    if not eligible:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="; ".join(reasons))
+
+    now = utc_now()
+    result = db.messages.update_one(
+        {"_id": message_id, "user_id": user_id, "status": "approved"},
+        {"$set": {"status": "sent", "manual_send_confirmed": True, "sent_at": now, "updated_at": now}},
+    )
+    if result.modified_count != 1:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Message status changed; refresh and try again.")
+    if prospect and prospect.get("status") in ("new", "relevant"):
+        db.prospects.update_one(
+            {"_id": prospect["_id"]},
+            {"$set": {"status": "contacted", "updated_at": now}},
+        )
+    if msg.get("campaign_id"):
+        db.campaign_prospects.update_one(
+            {"campaign_id": msg["campaign_id"], "prospect_id": msg["prospect_id"]},
+            {"$set": {"status": "sent", "updated_at": now}},
+        )
+    record_activity(
+        db,
+        user_id=user_id,
+        prospect_id=msg["prospect_id"],
+        campaign_id=msg.get("campaign_id"),
+        activity_type="manual_message_sent",
+        details={"message_id": message_id, "channel": msg["channel"]},
+    )
+    save_local_snapshot()
+    updated = db.messages.find_one({"_id": message_id, "user_id": user_id})
+    return {"message": {**updated, "id": updated["_id"]}}

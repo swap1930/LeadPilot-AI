@@ -13,6 +13,7 @@ from app.schemas import (
 )
 from app.security import get_current_user, utc_now
 from app.services.ai_service import generate_follow_up_draft
+from app.services.outreach_service import get_prospect_target_contact
 from app.services.tracking_service import (
     build_analytics_overview,
     compute_follow_ups_due,
@@ -25,15 +26,17 @@ router = APIRouter(tags=["Tracking, Inbox, Follow-ups & Analytics"])
 
 @router.get("/api/inbox")
 def get_inbox(
-    classification: Optional[str] = None,
     current_user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
     db = get_db()
     user_id = current_user["_id"]
-    query: dict[str, Any] = {"user_id": user_id}
-    if classification and classification != "all":
-        query["classification"] = classification
-
+    query: dict[str, Any] = {
+        "user_id": user_id,
+        "$or": [
+            {"direction": "inbound"},
+            {"direction": "outbound", "status": {"$in": ["sent", "delivered"]}},
+        ],
+    }
     messages = list(db.messages.find(query).sort("created_at", -1).limit(150))
     prospect_cache: dict[str, Any] = {}
     biz_cache: dict[str, Any] = {}
@@ -63,7 +66,7 @@ def get_inbox(
 
 
 @router.post("/api/inbox/record-reply", status_code=status.HTTP_201_CREATED)
-def record_manual_or_synced_reply(
+def record_manual_reply(
     payload: InboundReplyRecordRequest,
     current_user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
@@ -73,13 +76,25 @@ def record_manual_or_synced_reply(
     if not prospect:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Prospect not found")
 
+    latest_outbound = db.messages.find_one(
+        {
+            "user_id": user_id,
+            "prospect_id": payload.prospect_id,
+            "channel": payload.channel,
+            "direction": "outbound",
+            "status": {"$in": ["sent", "delivered"]},
+        },
+        sort=[("created_at", -1)],
+    )
     msg = record_inbound_reply(
         db,
         user_id=user_id,
         prospect=prospect,
         channel=payload.channel,
         content=payload.content.strip(),
-        campaign_id=payload.campaign_id,
+        campaign_id=payload.campaign_id or (latest_outbound or {}).get("campaign_id"),
+        thread_id=(latest_outbound or {}).get("thread_id"),
+        subject=(latest_outbound or {}).get("subject"),
     )
     return {"message": {**msg, "id": msg["_id"]}}
 
@@ -179,6 +194,10 @@ def list_follow_ups(current_user: dict[str, Any] = Depends(get_current_user)) ->
     )
     for d in drafts:
         d["id"] = d["_id"]
+        prospect = db.prospects.find_one({"_id": d["prospect_id"], "user_id": user_id})
+        business = db.businesses.find_one({"_id": prospect["business_id"]}) if prospect else None
+        d["business_name"] = business.get("name", "Unknown Business") if business else "Unknown Business"
+        d["target_contact"] = get_prospect_target_contact(db, business or {}, d.get("channel", "email"))
     return {"due_follow_ups": due_items, "pending_drafts": drafts}
 
 
