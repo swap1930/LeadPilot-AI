@@ -3,8 +3,12 @@ import ssl
 from email.message import EmailMessage
 from email.headerregistry import Address
 from email.utils import make_msgid
+from typing import Any
+
+from cryptography.fernet import InvalidToken
 
 from app.config import Settings
+from app.security import decrypt_secret
 
 
 class SMTPNotConfiguredError(Exception):
@@ -26,12 +30,41 @@ def ensure_smtp_configured(settings: Settings) -> None:
     if missing:
         raise SMTPNotConfiguredError(
             f"SMTP email sending is not configured. Missing: {', '.join(missing)}. "
-            "Set these values in backend/.env and restart the backend."
+            "Save your SMTP details in Settings or ask your administrator to configure a server default."
         )
     if settings.SMTP_USE_SSL and settings.SMTP_USE_STARTTLS:
         raise SMTPNotConfiguredError(
             "SMTP_USE_SSL and SMTP_USE_STARTTLS cannot both be enabled."
         )
+
+
+def get_smtp_settings_for_user(db: Any, user_id: str, defaults: Settings) -> Settings:
+    connection = db.channel_connections.find_one(
+        {"user_id": user_id, "channel": "email", "provider": "smtp"}
+    )
+    if not connection:
+        return defaults
+
+    smtp = connection.get("smtp") or {}
+    try:
+        password = decrypt_secret(smtp["password_encrypted"])
+    except (InvalidToken, KeyError) as exc:
+        raise SMTPNotConfiguredError(
+            "Saved SMTP credentials could not be decrypted. Re-save your email settings."
+        ) from exc
+
+    return defaults.model_copy(
+        update={
+            "SMTP_HOST": smtp["host"],
+            "SMTP_PORT": smtp["port"],
+            "SMTP_USERNAME": smtp["username"],
+            "SMTP_PASSWORD": password,
+            "SMTP_FROM_EMAIL": smtp["from_email"],
+            "SMTP_FROM_NAME": smtp["from_name"],
+            "SMTP_USE_SSL": smtp["use_ssl"],
+            "SMTP_USE_STARTTLS": smtp["use_starttls"],
+        }
+    )
 
 
 def send_email(to_email: str, subject: str, content: str, settings: Settings) -> str:

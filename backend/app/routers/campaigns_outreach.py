@@ -17,6 +17,7 @@ from app.services.email_service import (
     SMTPDeliveryError,
     SMTPNotConfiguredError,
     ensure_smtp_configured,
+    get_smtp_settings_for_user,
     send_email,
 )
 from app.services.outreach_service import check_outreach_eligibility
@@ -415,7 +416,8 @@ def send_outreach_message(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Approve this email draft before sending.")
 
     try:
-        ensure_smtp_configured(get_settings())
+        smtp_settings = get_smtp_settings_for_user(db, user_id, get_settings())
+        ensure_smtp_configured(smtp_settings)
     except SMTPNotConfiguredError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
 
@@ -450,7 +452,7 @@ def send_outreach_message(
             to_email=target,
             subject=msg.get("subject") or "",
             content=msg.get("content") or "",
-            settings=get_settings(),
+            settings=smtp_settings,
         )
     except SMTPDeliveryError as exc:
         now = utc_now()

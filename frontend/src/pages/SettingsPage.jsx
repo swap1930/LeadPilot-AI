@@ -1,6 +1,6 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Download, Trash2 } from 'lucide-react'
+import { Download, Pencil, Trash2 } from 'lucide-react'
 import { api, extractErrorMessage } from '../api/client'
 import { useAuth } from '../context/AuthContext'
 import ConfirmDialog from '../components/ConfirmDialog'
@@ -16,10 +16,43 @@ export default function SettingsPage() {
   const [serviceOffer, setServiceOffer] = useState(user?.settings?.service_offer || '')
   const [waitDays, setWaitDays] = useState(user?.settings?.default_no_response_days || 5)
   const [aiProvider, setAiProvider] = useState(user?.settings?.ai_provider || 'huggingface')
+  const [profileSaved, setProfileSaved] = useState(Boolean(user?.settings?.profile_saved))
+  const [profileEditing, setProfileEditing] = useState(!user?.settings?.profile_saved)
+  const [emailSettings, setEmailSettings] = useState({
+    host: '',
+    port: 587,
+    username: '',
+    password: '',
+    from_email: '',
+    from_name: '',
+    use_ssl: false,
+    use_starttls: true,
+  })
+  const [emailConfigured, setEmailConfigured] = useState(false)
+  const [systemDefaultAvailable, setSystemDefaultAvailable] = useState(false)
+  const [savedEmailSettings, setSavedEmailSettings] = useState(null)
+  const [emailEditing, setEmailEditing] = useState(true)
+  const [emailLoading, setEmailLoading] = useState(true)
+  const [emailSaving, setEmailSaving] = useState(false)
   const [statusMsg, setStatusMsg] = useState('')
   const [error, setError] = useState('')
   const [confirmDeleteAccount, setConfirmDeleteAccount] = useState(false)
   const [deletingAccount, setDeletingAccount] = useState(false)
+
+  useEffect(() => {
+    api.get('/api/settings/email')
+      .then(({ data }) => {
+        const saved = data.email_settings
+        const values = { ...emailSettings, ...saved, password: '' }
+        setEmailSettings(values)
+        setSavedEmailSettings(values)
+        setEmailConfigured(saved.configured)
+        setSystemDefaultAvailable(saved.system_default_available)
+        setEmailEditing(!saved.configured)
+      })
+      .catch((err) => setError(extractErrorMessage(err)))
+      .finally(() => setEmailLoading(false))
+  }, [])
 
   const handleSaveProfile = async (e) => {
     e.preventDefault()
@@ -36,9 +69,33 @@ export default function SettingsPage() {
         ai_provider: aiProvider,
       })
       setUser(data.user)
+      setProfileSaved(true)
+      setProfileEditing(false)
       setStatusMsg('Profile & outreach defaults saved.')
     } catch (err) {
       setError(extractErrorMessage(err))
+    }
+  }
+
+  const handleSaveEmailSettings = async (e) => {
+    e.preventDefault()
+    setError('')
+    setStatusMsg('')
+    setEmailSaving(true)
+    try {
+      const { data } = await api.put('/api/settings/email', emailSettings)
+      const saved = data.email_settings
+      const values = { ...emailSettings, ...saved, password: '' }
+      setEmailSettings(values)
+      setSavedEmailSettings(values)
+      setEmailConfigured(saved.configured)
+      setSystemDefaultAvailable(saved.system_default_available)
+      setEmailEditing(false)
+      setStatusMsg('Your email sending settings were saved securely.')
+    } catch (err) {
+      setError(extractErrorMessage(err))
+    } finally {
+      setEmailSaving(false)
     }
   }
 
@@ -95,9 +152,40 @@ export default function SettingsPage() {
       {error && <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-sm text-rose-700">{error}</div>}
       {statusMsg && <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-sm text-emerald-800">{statusMsg}</div>}
 
-      {/* Profile & AI settings */}
+      {profileSaved && !profileEditing ? (
+        <section className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+          <div className="flex items-center justify-between gap-3">
+            <h2 className="text-base font-semibold text-slate-900">Profile & Outreach Defaults</h2>
+            <button type="button" onClick={() => setProfileEditing(true)} className="px-3 py-2 rounded-xl border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5">
+              <Pencil className="w-4 h-4" /> Edit profile
+            </button>
+          </div>
+          <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
+            <div><dt className="text-xs text-slate-500">Your name</dt><dd className="mt-1 text-slate-900">{name || '—'}</dd></div>
+            <div><dt className="text-xs text-slate-500">Account email</dt><dd className="mt-1 text-slate-900">{user?.email || '—'}</dd></div>
+            <div><dt className="text-xs text-slate-500">Agency / Company</dt><dd className="mt-1 text-slate-900">{companyName || '—'}</dd></div>
+            <div><dt className="text-xs text-slate-500">WhatsApp number</dt><dd className="mt-1 text-slate-900">{whatsappNumber || '—'}</dd></div>
+            <div><dt className="text-xs text-slate-500">Instagram username</dt><dd className="mt-1 text-slate-900">{instagramUsername ? `@${instagramUsername.replace(/^@/, '')}` : '—'}</dd></div>
+            <div><dt className="text-xs text-slate-500">No-response window</dt><dd className="mt-1 text-slate-900">{waitDays} days</dd></div>
+            <div><dt className="text-xs text-slate-500">AI draft provider</dt><dd className="mt-1 text-slate-900">{aiProvider === 'template' ? 'Evidence-Grounded Templates only' : 'Hugging Face Inference API'}</dd></div>
+            <div className="sm:col-span-2"><dt className="text-xs text-slate-500">Default service offer</dt><dd className="mt-1 whitespace-pre-wrap text-slate-900">{serviceOffer || '—'}</dd></div>
+          </dl>
+        </section>
+      ) : (
       <form onSubmit={handleSaveProfile} className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
-        <h2 className="text-base font-semibold text-slate-900">Profile & Outreach Defaults</h2>
+        <div className="flex items-center justify-between gap-3">
+          <h2 className="text-base font-semibold text-slate-900">Profile & Outreach Defaults</h2>
+          {profileSaved && <button type="button" onClick={() => {
+            setName(user?.name || '')
+            setCompanyName(user?.settings?.company_name || '')
+            setWhatsappNumber(user?.settings?.whatsapp_number || '')
+            setInstagramUsername(user?.settings?.instagram_username || '')
+            setServiceOffer(user?.settings?.service_offer || '')
+            setWaitDays(user?.settings?.default_no_response_days || 5)
+            setAiProvider(user?.settings?.ai_provider || 'huggingface')
+            setProfileEditing(false)
+          }} className="text-sm text-slate-600 hover:text-slate-900">Cancel</button>}
+        </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
             <label className="block text-xs font-medium text-slate-600 mb-1">Your name</label>
@@ -146,16 +234,85 @@ export default function SettingsPage() {
           <textarea rows={2} value={serviceOffer} onChange={(e) => setServiceOffer(e.target.value)} className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm" placeholder="Describe what you offer to businesses..." />
         </div>
         <button type="submit" className="px-4 py-2 rounded-xl bg-blue-600 text-white text-sm font-medium hover:bg-blue-700">
-          Save Settings
+          Save Profile
         </button>
       </form>
+      )}
 
-      <div className="rounded-2xl border border-blue-200 bg-blue-50 p-5 space-y-2">
-        <h2 className="text-base font-semibold text-blue-950">Channel sending</h2>
-        <p className="text-sm text-blue-900">
-          Email sends through the SMTP server configured in backend/.env after approval. WhatsApp opens a Click to Chat link, and Instagram opens the prospect profile with the prepared text copied; send those messages manually in the selected app. Incoming replies are not synced automatically, so add them manually in Inbox.
-        </p>
-      </div>
+      {emailConfigured && !emailEditing ? (
+        <section className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900">Email sending (SMTP)</h2>
+              <p className="mt-1 text-xs text-emerald-700">Your personal SMTP settings are saved and will be used for your approved email sends.</p>
+            </div>
+            <button type="button" onClick={() => setEmailEditing(true)} className="px-3 py-2 rounded-xl border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5">
+              <Pencil className="w-4 h-4" /> Edit email settings
+            </button>
+          </div>
+          <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
+            <div><dt className="text-xs text-slate-500">SMTP server</dt><dd className="mt-1 text-slate-900">{emailSettings.host}:{emailSettings.port}</dd></div>
+            <div><dt className="text-xs text-slate-500">SMTP username</dt><dd className="mt-1 text-slate-900">{emailSettings.username}</dd></div>
+            <div><dt className="text-xs text-slate-500">Sender email</dt><dd className="mt-1 text-slate-900">{emailSettings.from_email}</dd></div>
+            <div><dt className="text-xs text-slate-500">Sender name</dt><dd className="mt-1 text-slate-900">{emailSettings.from_name}</dd></div>
+          </dl>
+        </section>
+      ) : (
+        <form onSubmit={handleSaveEmailSettings} className="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900">Email sending (SMTP)</h2>
+              <p className="mt-1 text-xs text-slate-500">
+                {systemDefaultAvailable
+                  ? 'Until you save personal settings, approved email sends use the system email server.'
+                  : 'Add your email provider’s SMTP details. Credentials are encrypted before storage and are never shown again.'}
+              </p>
+            </div>
+            {emailConfigured && <button type="button" onClick={() => {
+              setEmailSettings(savedEmailSettings)
+              setEmailEditing(false)
+            }} className="text-sm text-slate-600 hover:text-slate-900">Cancel</button>}
+          </div>
+          {emailLoading ? <p className="text-sm text-slate-500">Loading email settings…</p> : (
+            <>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">SMTP host</label>
+                  <input required type="text" value={emailSettings.host} onChange={(e) => setEmailSettings({ ...emailSettings, host: e.target.value })} placeholder="smtp.example.com" className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm" />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">SMTP port</label>
+                  <input required type="number" min={1} max={65535} value={emailSettings.port} onChange={(e) => setEmailSettings({ ...emailSettings, port: Number(e.target.value) })} className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm" />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">SMTP username</label>
+                  <input required type="text" autoComplete="username" value={emailSettings.username} onChange={(e) => setEmailSettings({ ...emailSettings, username: e.target.value })} className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm" />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">SMTP password</label>
+                  <input required={!emailConfigured} type="password" autoComplete="new-password" value={emailSettings.password} onChange={(e) => setEmailSettings({ ...emailSettings, password: e.target.value })} placeholder={emailConfigured ? 'Leave blank to keep the current password' : 'Your email provider password or app password'} className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm" />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Sender email</label>
+                  <input required type="email" value={emailSettings.from_email} onChange={(e) => setEmailSettings({ ...emailSettings, from_email: e.target.value })} className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm" />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Sender name</label>
+                  <input required type="text" value={emailSettings.from_name} onChange={(e) => setEmailSettings({ ...emailSettings, from_name: e.target.value })} placeholder={name || 'Your name or company'} className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm" />
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-5 text-sm text-slate-700">
+                <label className="inline-flex items-center gap-2"><input type="checkbox" checked={emailSettings.use_ssl} onChange={(e) => setEmailSettings({ ...emailSettings, use_ssl: e.target.checked, use_starttls: e.target.checked ? false : emailSettings.use_starttls })} /> Use SSL</label>
+                <label className="inline-flex items-center gap-2"><input type="checkbox" checked={emailSettings.use_starttls} onChange={(e) => setEmailSettings({ ...emailSettings, use_starttls: e.target.checked, use_ssl: e.target.checked ? false : emailSettings.use_ssl })} /> Use STARTTLS</label>
+              </div>
+              <p className="text-xs text-slate-500">WhatsApp opens a Click to Chat link and Instagram opens the prospect profile with the prepared text copied; send those manually. Incoming replies are not synced automatically, so add them in Inbox.</p>
+              <button type="submit" disabled={emailSaving} className="px-4 py-2 rounded-xl bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 disabled:opacity-60">
+                {emailSaving ? 'Saving…' : 'Save email settings'}
+              </button>
+            </>
+          )}
+        </form>
+      )}
 
       {/* Privacy & Data Controls */}
       <div className="bg-white border border-slate-200 rounded-2xl p-6 flex flex-wrap items-center justify-between gap-4">

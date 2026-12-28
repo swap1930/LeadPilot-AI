@@ -35,7 +35,7 @@ FastAPI Backend (backend/app/)
    - A generic `phone` number is **never** automatically marked as verified WhatsApp availability; WhatsApp is marked `"verified"` / available only when an explicit `wa.me/` or `api.whatsapp.com` link or explicit WhatsApp listing is discovered on a public source.
 2. **Human-in-the-Loop Outreach Gate**:
    - Outbound messages are created in `"draft"` or `"awaiting_approval"` state.
-   - Email drafts require approval and are delivered by the backend through configured SMTP credentials. WhatsApp and Instagram are manual channel links; the user sends there and confirms in LeadPilot.
+   - Email drafts require approval and are delivered by the backend through the user's encrypted SMTP settings, falling back to server SMTP settings when the user has not configured email. WhatsApp and Instagram are manual channel links; the user sends there and confirms in LeadPilot.
 3. **User Data Isolation**:
    - All user-owned documents (`prospects`, `saved_searches`, `campaigns`, `campaign_prospects`, `messages`, `activities`, `channel_connections`, `suppression_list`, `automation_jobs`) carry `user_id` and every read/write query filters by the authenticated `user_id`.
 4. **Suppression & Duplicate-Send Protection**:
@@ -62,7 +62,7 @@ FastAPI Backend (backend/app/)
 | `campaign_prospects` | `_id, user_id, campaign_id, prospect_id, status, added_at` | `(campaign_id, prospect_id)` (unique) |
 | `messages` | `_id, user_id, campaign_id, prospect_id, channel, direction, subject, content, status, classification, provider_message_id, idempotency_key, error_reason, approved_at, sent_at, delivered_at, created_at` | `(user_id, campaign_id)`, `(user_id, prospect_id)`, `idempotency_key` |
 | `activities` | `_id, user_id, prospect_id, campaign_id, activity_type, details, created_at` | `(user_id, prospect_id, created_at)` |
-| `channel_connections` | `_id, user_id, channel, provider_account_id, connection_status, scopes, encrypted_tokens, created_at, updated_at` | `(user_id, channel)` (unique) |
+| `channel_connections` | `_id, user_id, channel, provider, connection_status, encrypted_tokens, smtp (SMTP fields and encrypted password), created_at, updated_at` | `(user_id, channel)` (unique) |
 | `suppression_list` | `_id, user_id, channel, contact_value_hash, reason, created_at` | `(user_id, channel, contact_value_hash)` (unique) |
 | `automation_jobs` | `_id, user_id, job_type, payload, status, run_at, attempts, last_error, created_at` | `(status, run_at)` |
 
@@ -77,6 +77,6 @@ Copy `backend/.env.example` to `backend/.env` and `frontend/.env.example` to `fr
 - `HF_API_TOKEN` & `HF_MODEL_ID`: Optional Hugging Face Inference API credentials for AI drafting/classification. Falls back cleanly to evidence-grounded templates when not configured.
 - `WEBHOOK_SECRET`: HMAC secret for verifying incoming webhook events.
 
-Outbound email uses the backend SMTP settings (`SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, and `SMTP_FROM_EMAIL`) and is sent only after approval. WhatsApp uses Click to Chat; Instagram opens the prospect's profile and copies the prepared message for manual sending. Replies are not synced automatically and must be added manually in Inbox. Credentials stay in the backend environment and are never returned to the frontend.
+Users configure their personal SMTP host, port, username, password, sender address/name, and TLS mode in Settings. Passwords are encrypted in `channel_connections` and never returned to the frontend. The backend environment SMTP configuration remains a fallback for users without personal settings. Set a stable `CREDENTIAL_ENCRYPTION_KEY` in deployments and keep it unchanged while credentials encrypted with it remain stored. Email is sent only after approval. WhatsApp uses Click to Chat; Instagram opens the prospect's profile and copies the prepared message for manual sending. Replies are not synced automatically and must be added manually in Inbox.
 
-The signed webhook endpoint remains available for external provider events tied to messages that have a provider message ID. SMTP delivery does not provide an inbox sync mechanism. Previously stored channel connection records are legacy data; the current flow does not create or use them.
+The signed webhook endpoint remains available for external provider events tied to messages that have a provider message ID. SMTP delivery does not provide an inbox sync mechanism.

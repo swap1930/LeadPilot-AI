@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from app.db import get_db, reset_db_for_tests
 from app.main import create_app
-from app.security import utc_now
+from app.security import decrypt_secret, utc_now
 from app.services.email_service import SMTPNotConfiguredError
 from app.services.enrichment_service import extract_contacts_from_html
 
@@ -336,6 +336,21 @@ def test_outreach_approval_gate_suppression_duplicate_and_webhook(client: TestCl
     assert approve_resp.status_code == 200
     assert approve_resp.json()["message"]["status"] == "approved"
 
+    email_settings = {
+        "host": "smtp.user.example",
+        "port": 465,
+        "username": "sender@user.example",
+        "password": "user-specific-app-password",
+        "from_email": "sender@user.example",
+        "from_name": "Founder",
+        "use_ssl": True,
+        "use_starttls": False,
+    }
+    saved_email_settings = client.put("/api/settings/email", json=email_settings, headers=headers)
+    assert saved_email_settings.status_code == 200, saved_email_settings.text
+    assert saved_email_settings.json()["email_settings"]["configured"] is True
+    assert "password" not in saved_email_settings.json()["email_settings"]
+
     with patch(
         "app.routers.campaigns_outreach.ensure_smtp_configured",
         side_effect=SMTPNotConfiguredError("SMTP settings missing."),
@@ -352,6 +367,11 @@ def test_outreach_approval_gate_suppression_duplicate_and_webhook(client: TestCl
     assert sent.json()["message"]["status"] == "sent"
     assert sent.json()["message"]["email_message_id"] == "<message-id@example.com>"
     smtp_send.assert_called_once()
+    used_settings = smtp_send.call_args.kwargs["settings"]
+    assert used_settings.SMTP_HOST == email_settings["host"]
+    assert used_settings.SMTP_USERNAME == email_settings["username"]
+    assert used_settings.SMTP_PASSWORD == email_settings["password"]
+    assert used_settings.SMTP_FROM_EMAIL == email_settings["from_email"]
     inbox_ids = [message["id"] for message in client.get("/api/inbox", headers=headers).json()["messages"]]
     assert msg_id in inbox_ids
 
@@ -481,3 +501,58 @@ def test_follow_up_waiting_period(client: TestClient):
     due = fu_resp.json()["due_follow_ups"]
     assert len(due) == 1
     assert due[0]["business_name"] == "Apex Gym"
+
+
+def test_profile_and_smtp_settings_are_saved_privately(client: TestClient):
+    headers = _signup_and_headers(client, "settings-owner@example.com", "Settings Owner")
+    profile_response = client.patch(
+        "/api/settings/profile",
+        json={
+            "name": "Updated Owner",
+            "company_name": "Example Studio",
+            "service_offer": "Custom website design",
+            "default_no_response_days": 7,
+        },
+        headers=headers,
+    )
+    assert profile_response.status_code == 200
+    assert profile_response.json()["user"]["settings"]["profile_saved"] is True
+
+    email_payload = {
+        "host": "smtp.secure.example",
+        "port": 587,
+        "username": "owner@example.com",
+        "password": "private-mail-password",
+        "from_email": "owner@example.com",
+        "from_name": "Example Studio",
+        "use_ssl": False,
+        "use_starttls": True,
+    }
+    saved = client.put("/api/settings/email", json=email_payload, headers=headers)
+    assert saved.status_code == 200, saved.text
+    settings_response = client.get("/api/settings/email", headers=headers)
+    public_settings = settings_response.json()["email_settings"]
+    assert public_settings["configured"] is True
+    assert public_settings["host"] == email_payload["host"]
+    assert "password" not in public_settings
+    assert "password_encrypted" not in settings_response.text
+
+    db = get_db()
+    connection = db.channel_connections.find_one({"channel": "email", "provider": "smtp"})
+    stored_password = connection["smtp"]["password_encrypted"]
+    assert stored_password != email_payload["password"]
+    assert decrypt_secret(stored_password) == email_payload["password"]
+
+    updated = client.put(
+        "/api/settings/email",
+        json={**email_payload, "host": "smtp.updated.example", "password": ""},
+        headers=headers,
+    )
+    assert updated.status_code == 200
+    updated_connection = db.channel_connections.find_one({"channel": "email", "provider": "smtp"})
+    assert updated_connection["smtp"]["password_encrypted"] == stored_password
+    assert updated.json()["email_settings"]["host"] == "smtp.updated.example"
+
+    other_headers = _signup_and_headers(client, "other-settings-owner@example.com", "Other Owner")
+    other_settings = client.get("/api/settings/email", headers=other_headers).json()["email_settings"]
+    assert other_settings["configured"] is False

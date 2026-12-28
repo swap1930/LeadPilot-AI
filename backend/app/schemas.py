@@ -74,6 +74,17 @@ class UserProfileUpdate(BaseModel):
     instagram_username: Optional[str] = Field(default=None, max_length=50)
 
 
+class SMTPSettingsUpdate(BaseModel):
+    host: str = Field(min_length=1, max_length=253)
+    port: int = Field(ge=1, le=65535)
+    username: str = Field(min_length=1, max_length=254)
+    password: Optional[str] = Field(default=None, max_length=1024)
+    from_email: EmailStr
+    from_name: str = Field(min_length=1, max_length=100)
+    use_ssl: bool = False
+    use_starttls: bool = True
+
+
 # --- Discovery & Search ---
 class SearchFilters(BaseModel):
     website_filter: Optional[Literal["all", "has_website", "no_website_verified"]] = "all"

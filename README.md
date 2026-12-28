@@ -10,7 +10,7 @@
 - **Prospects & Suppression (`/prospects`)**: Save businesses to your isolated account, add notes/tags, inspect channel eligibility, or exclude contacts (automatically hashed into `suppression_list`).
 - **Campaigns & Human-Approved Outreach (`/campaigns`)**: Create campaigns, generate personalized drafts via Hugging Face Inference API (with grounded template fallback), edit and approve them, then send email through configured SMTP or open WhatsApp Click to Chat / Instagram profile links for manual sending.
 - **Inbox, Follow-ups & Real-Event Analytics (`/inbox`, `/follow-ups`, `/analytics`)**: Record and classify replies (with manual correction and automatic opt-out suppression), evaluate follow-ups due after a configurable no-response waiting window (APScheduler worker + API), and chart real collected events with Recharts.
-- **Settings & Privacy (`/settings`)**: Configure profile and contact details, service defaults, export user data as JSON, or delete your account. Email and social message links require no channel login in LeadPilot; incoming replies must be added manually in Inbox.
+- **Settings & Privacy (`/settings`)**: Configure your profile, outreach defaults, and personal SMTP email delivery, export user data as JSON, or delete your account. SMTP credentials are encrypted and never returned to the frontend; incoming replies must be added manually in Inbox.
 
 ---
 
@@ -34,7 +34,7 @@ cd backend
 .venv\Scripts\python.exe -m pytest -v
 ```
 
-To send email directly from Composer, set `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, and `SMTP_FROM_EMAIL` in `backend/.env`. Use either implicit TLS (`SMTP_USE_SSL=true`, `SMTP_USE_STARTTLS=false`, commonly port 465) or STARTTLS (`SMTP_USE_SSL=false`, `SMTP_USE_STARTTLS=true`, commonly port 587); never enable both. Email requires draft approval and is sent only to the prospect's saved email address. WhatsApp and Instagram continue to open manual-send flows.
+To send email directly from Composer, enter your SMTP host, port, username, password, sender address, and TLS option in **Settings**. Credentials are encrypted in storage, and changing other email settings does not require re-entering the saved password. A system SMTP configuration in `backend/.env` remains available as a fallback until you save personal settings. Use either implicit TLS (commonly port 465) or STARTTLS (commonly port 587), not both. Email requires draft approval and is sent only to the prospect's saved email address. WhatsApp and Instagram continue to open manual-send flows.
 
 ### 2. Frontend (React + Vite + Tailwind)
 

@@ -5,16 +5,19 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
+from app.config import get_settings
 from app.db import get_db, save_local_snapshot
 from app.schemas import (
     LoginRequest,
     PasswordResetConfirmRequest,
     PasswordResetRequest,
+    SMTPSettingsUpdate,
     SignupRequest,
     UserProfileUpdate,
 )
 from app.security import (
     create_access_token,
+    encrypt_secret,
     ensure_utc,
     get_current_user,
     hash_password,
@@ -158,11 +161,111 @@ def update_profile(
     if payload.instagram_username is not None:
         settings_obj["instagram_username"] = payload.instagram_username.strip().lstrip("@")
 
+    settings_obj["profile_saved"] = True
     updates["settings"] = settings_obj
     db.users.update_one({"_id": current_user["_id"]}, {"$set": updates})
     save_local_snapshot()
     updated = db.users.find_one({"_id": current_user["_id"]})
     return {"user": _serialize_user(updated)}
+
+
+@router.get("/api/settings/email")
+def get_email_settings(current_user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    db = get_db()
+    connection = db.channel_connections.find_one(
+        {"user_id": current_user["_id"], "channel": "email"}
+    )
+    is_smtp = bool(connection and connection.get("provider") == "smtp")
+    smtp = (connection or {}).get("smtp") or {} if is_smtp else {}
+    settings = get_settings()
+    system_default_available = all(
+        value.strip()
+        for value in (
+            settings.SMTP_HOST,
+            settings.SMTP_USERNAME,
+            settings.SMTP_PASSWORD,
+            settings.SMTP_FROM_EMAIL,
+        )
+    )
+    return {
+        "email_settings": {
+            "configured": is_smtp,
+            "system_default_available": system_default_available,
+            "host": smtp.get("host", ""),
+            "port": smtp.get("port", 587),
+            "username": smtp.get("username", ""),
+            "from_email": smtp.get("from_email", ""),
+            "from_name": smtp.get("from_name", ""),
+            "use_ssl": smtp.get("use_ssl", False),
+            "use_starttls": smtp.get("use_starttls", True),
+        }
+    }
+
+
+@router.put("/api/settings/email")
+def update_email_settings(
+    payload: SMTPSettingsUpdate,
+    current_user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    db = get_db()
+    connection_filter = {
+        "user_id": current_user["_id"],
+        "channel": "email",
+    }
+    existing = db.channel_connections.find_one(connection_filter)
+    if existing and existing.get("provider") != "smtp":
+        existing = None
+    password = payload.password or ""
+    if not existing and not password:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Enter an SMTP password to save your email settings.",
+        )
+    if payload.use_ssl and payload.use_starttls:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Choose SSL or STARTTLS; both cannot be enabled together.",
+        )
+    host = payload.host.strip()
+    username = payload.username.strip()
+    from_name = payload.from_name.strip()
+    if not host or not username or not from_name:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="SMTP host, username, and sender name cannot be blank.",
+        )
+
+    smtp = {
+        "host": host,
+        "port": payload.port,
+        "username": username,
+        "password_encrypted": encrypt_secret(password) if password else existing["smtp"]["password_encrypted"],
+        "from_email": str(payload.from_email).strip(),
+        "from_name": from_name,
+        "use_ssl": payload.use_ssl,
+        "use_starttls": payload.use_starttls,
+    }
+
+    db.channel_connections.update_one(
+        connection_filter,
+        {
+            "$set": {
+                "provider": "smtp",
+                "connection_status": "configured",
+                "smtp": smtp,
+                "updated_at": utc_now(),
+            },
+            "$setOnInsert": {
+                "_id": f"conn_{current_user['_id']}_email",
+                "user_id": current_user["_id"],
+                "channel": "email",
+                "created_at": utc_now(),
+            },
+        },
+        upsert=True,
+    )
+    save_local_snapshot()
+    return get_email_settings(current_user)
 
 
 @router.get("/api/settings/export")

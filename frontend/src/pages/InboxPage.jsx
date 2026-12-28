@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react'
-import { ChevronDown, Trash2 } from 'lucide-react'
+import { ChevronDown, MessageSquare, Trash2 } from 'lucide-react'
 import { api, extractErrorMessage } from '../api/client'
-import { MessageStatusBadge } from '../components/StatusBadge'
 import ConfirmDialog from '../components/ConfirmDialog'
 
 const CLASSIFICATIONS = [
@@ -192,7 +191,6 @@ export default function InboxPage() {
           {conversations.map((conversation) => {
             const latest = conversation.messages[conversation.messages.length - 1]
             const expanded = expandedId === conversation.id
-            const preview = latest.content?.replace(/\s+/g, ' ').slice(0, 100)
             return (
               <section key={conversation.id} className="bg-white border border-slate-200 rounded-2xl p-5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -208,25 +206,29 @@ export default function InboxPage() {
                       aria-expanded={expanded}
                       aria-label={`${expanded ? 'Collapse' : 'Expand'} conversation with ${latest.business_name}`}
                       onClick={() => setExpandedId(expanded ? null : conversation.id)}
-                      className="inline-flex items-center gap-2 rounded-lg px-2 py-1 text-xs text-slate-600 hover:bg-slate-50"
+                      className="inline-flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
                     >
-                      {preview}{latest.content?.length > 100 ? '…' : ''}
+                      <MessageSquare className="h-4 w-4" />
+                      {expanded ? 'Hide chat' : 'View chat'}
                       <ChevronDown className={`h-4 w-4 transition-transform ${expanded ? 'rotate-180' : ''}`} />
                     </button>
                   </div>
                 </div>
                 {expanded && (
-                  <div className="space-y-3 border-t border-slate-100 pt-3">
+                  <div className="space-y-4 rounded-xl border-t border-slate-100 bg-slate-50/70 px-3 py-4 sm:px-5">
                     {conversation.messages.map((m) => (
-                      <article key={m.id} className={`rounded-xl p-3 ${m.direction === 'inbound' ? 'bg-blue-50' : 'bg-slate-50'}`}>
-                        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2 text-xs font-medium text-slate-700">
-                            <span>{m.direction === 'inbound' ? 'Client' : 'You'}</span>
-                            <span>·</span><span>{m.created_at ? new Date(m.created_at).toLocaleString() : ''}</span>
-                            <MessageStatusBadge status={m.status} />
-                          </div>
-                          <div className="flex items-center gap-2">
-                            {m.direction === 'inbound' && (
+                      <div key={m.id} className={`flex ${m.direction === 'inbound' ? 'justify-start' : 'justify-end'}`}>
+                        <article className={`w-full max-w-[85%] rounded-2xl p-3 shadow-sm sm:max-w-[75%] ${m.direction === 'inbound' ? 'rounded-tl-sm bg-white' : 'rounded-tr-sm bg-sky-100'}`}>
+                          <div className={`mb-2 flex flex-wrap items-center justify-between gap-2 text-xs ${m.direction === 'inbound' ? 'text-slate-500' : 'text-slate-500'}`}>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-semibold">{m.direction === 'inbound' ? latest.business_name : 'You'}</span>
+                              <span>{m.created_at ? new Date(m.created_at).toLocaleString() : ''}</span>
+                              <span className={`rounded-full px-2 py-0.5 font-medium ${m.direction === 'inbound' ? 'bg-slate-100 text-slate-600' : 'bg-sky-200 text-sky-900'}`}>
+                                {m.status?.replaceAll('_', ' ')}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              {m.direction === 'inbound' && (
                               <select
                                 aria-label="Reply classification"
                                 value={m.classification || 'neutral'}
@@ -239,21 +241,22 @@ export default function InboxPage() {
                                   </option>
                                 ))}
                               </select>
-                            )}
-                            <button
-                              type="button"
-                              title="Delete message"
-                              aria-label={`Delete message from ${m.business_name}`}
-                              onClick={() => setMessageToDelete(m)}
-                              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
+                              )}
+                              <button
+                                type="button"
+                                title="Delete message"
+                                aria-label={`Delete message from ${m.business_name}`}
+                                onClick={() => setMessageToDelete(m)}
+                                className={`rounded-lg p-1.5 ${m.direction === 'inbound' ? 'text-slate-400 hover:bg-rose-50 hover:text-rose-600' : 'text-slate-500 hover:bg-sky-200 hover:text-slate-800'}`}
+                              >
+                                <Trash2 className="h-4 w-4" />
+                              </button>
+                            </div>
                           </div>
-                        </div>
-                        {m.subject && <div className="mb-1 text-xs font-medium text-slate-800">{m.subject}</div>}
-                        <p className="whitespace-pre-line text-sm text-slate-700">{m.content}</p>
-                      </article>
+                          {m.subject && <div className="mb-1 text-xs font-semibold text-slate-800">{m.subject}</div>}
+                          <p className="whitespace-pre-line text-sm text-slate-700">{m.content}</p>
+                        </article>
+                      </div>
                     ))}
                   </div>
                 )}

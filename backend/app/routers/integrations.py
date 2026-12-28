@@ -16,16 +16,31 @@ router = APIRouter(tags=["Integrations & Webhooks"])
 
 @router.get("/api/integrations")
 def list_integrations(current_user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    db = get_db()
+    email_connection = db.channel_connections.find_one(
+        {"user_id": current_user["_id"], "channel": "email", "provider": "smtp"}
+    )
+    settings = get_settings()
+    system_default_available = all(
+        value.strip()
+        for value in (
+            settings.SMTP_HOST,
+            settings.SMTP_USERNAME,
+            settings.SMTP_PASSWORD,
+            settings.SMTP_FROM_EMAIL,
+        )
+    )
+    email_configured = bool(email_connection) or system_default_available
     return {
         "integrations": [
             {
                 "channel": "email",
-                "display_name": "Email (mailto)",
-                "connection_status": "manual",
-                "provider": "mailto",
+                "display_name": "Email (SMTP)",
+                "connection_status": "configured" if email_configured else "not_configured",
+                "provider": "smtp",
                 "provider_account_id": None,
                 "oauth_configured": False,
-                "notes": "Opens your chosen email app with the prospect, subject, and prepared message. Replies must be logged manually.",
+                "notes": "Approved email drafts use your personal SMTP settings or the configured system default. Replies must be logged manually.",
             },
             {
                 "channel": "whatsapp",
