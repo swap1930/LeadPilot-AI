@@ -188,6 +188,7 @@ async def stream_search_businesses(
         seen_names: set[tuple[str, str]] = set()
         filtered_ids: list[str] = []
         filtered_total = 0
+        discovery_count = 0
         start_idx = (payload.page - 1) * payload.page_size
         end_idx = start_idx + payload.page_size
 
@@ -222,6 +223,37 @@ async def stream_search_businesses(
                     seen_names.add(name_key)
 
                 doc = upsert_business_and_contacts(db, normalized)
+                should_enrich = payload.filters.enrich_contacts and discovery_count < 5
+                preview_sent = False
+                can_preview = (
+                    should_enrich
+                    and (payload.filters.website_filter or "all") == "all"
+                    and not payload.filters.has_email
+                    and not payload.filters.has_phone
+                )
+                if can_preview:
+                    preview_matches = apply_search_filters(
+                        [doc],
+                        website_filter="all",
+                        has_email=False,
+                        has_phone=False,
+                        min_rating=payload.filters.min_rating,
+                    )
+                    if preview_matches and start_idx <= filtered_total < end_idx:
+                        preview = attach_contact_summary(db, doc, user_id=user_id)
+                        yield json.dumps(
+                            jsonable_encoder({"type": "result", "business": preview})
+                        ) + "\n"
+                        preview_sent = True
+
+                if should_enrich:
+                    try:
+                        await enrich_business_record(db, doc["_id"])
+                    except Exception as exc:
+                        logger.warning("Auto-enrichment skipped for %s: %s", doc["_id"], exc)
+                    doc = db.businesses.find_one({"_id": doc["_id"]}) or doc
+                discovery_count += 1
+
                 filtered = apply_search_filters(
                     [doc],
                     website_filter=payload.filters.website_filter or "all",
@@ -235,7 +267,10 @@ async def stream_search_businesses(
                 filtered_ids.append(doc["_id"])
                 if start_idx <= filtered_total < end_idx:
                     result = attach_contact_summary(db, doc, user_id=user_id)
-                    yield json.dumps(jsonable_encoder({"type": "result", "business": result})) + "\n"
+                    event_type = "update" if preview_sent else "result"
+                    yield json.dumps(
+                        jsonable_encoder({"type": event_type, "business": result})
+                    ) + "\n"
                 filtered_total += 1
 
             search_doc = {

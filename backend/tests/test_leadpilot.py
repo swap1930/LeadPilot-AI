@@ -400,6 +400,42 @@ def test_streaming_business_search_returns_incremental_result_events(client: Tes
     assert events[-1]["total"] == 2
 
 
+def test_streaming_business_search_keeps_auto_enrichment_incremental(client: TestClient):
+    headers = _signup_and_headers(client, "stream-enrichment@example.com", "Stream Enrichment")
+    mock_geo = {"lat": 18.5204, "lon": 73.8567, "display_name": "Pune, Maharashtra, India", "city": "Pune"}
+    mock_element = {
+        "type": "node",
+        "id": 203,
+        "lat": 18.521,
+        "lon": 73.857,
+        "tags": {"name": "Enriched Cafe", "amenity": "cafe", "addr:city": "Pune"},
+    }
+
+    async def mock_stream(**_kwargs):
+        yield mock_element
+
+    with patch("app.routers.discovery.geocode_location", new=AsyncMock(return_value=mock_geo)), patch(
+        "app.routers.discovery.stream_overpass_businesses", new=mock_stream
+    ), patch("app.routers.discovery.enrich_business_record", new=AsyncMock()) as enrich:
+        response = client.post(
+            "/api/search/businesses/stream",
+            json={
+                "business_type": "cafes",
+                "location": "Pune",
+                "filters": {"enrich_contacts": True},
+            },
+            headers=headers,
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("application/x-ndjson")
+    events = [json.loads(line) for line in response.text.splitlines()]
+    assert [event["type"] for event in events] == ["meta", "result", "update", "complete"]
+    assert events[1]["business"]["name"] == "Enriched Cafe"
+    assert events[2]["business"]["id"] == events[1]["business"]["id"]
+    enrich.assert_awaited_once()
+
+
 def test_html_contact_extraction_honesty():
     html_no_wa = """
     <html><body>

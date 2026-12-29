@@ -92,6 +92,7 @@ export default function SearchPage() {
     setError('')
     setSearchMeta(null)
     setResults([])
+    setMapReadyForSearchId(null)
     setLoading(true)
     try {
       const payload = {
@@ -110,11 +111,7 @@ export default function SearchPage() {
           enrich_contacts: enrichContacts,
         },
       }
-      if (payload.filters.enrich_contacts) {
-        const { data } = await api.post('/api/search/businesses', payload)
-        setResults(data.results || [])
-        setSearchMeta(data)
-      } else {
+      {
         const token = localStorage.getItem('leadpilot_token')
         const apiBaseURL = (api.defaults.baseURL || '').replace(/\/+$/, '')
         const response = await fetch(`${apiBaseURL}/api/search/businesses/stream`, {
@@ -149,8 +146,15 @@ export default function SearchPage() {
             setSearchMeta({ ...event, total: null, search_id: null })
           } else if (event.type === 'result') {
             setResults((current) => [...current, event.business])
+          } else if (event.type === 'update') {
+            setResults((current) =>
+              current.map((business) =>
+                business.id === event.business.id ? event.business : business
+              )
+            )
           } else if (event.type === 'complete') {
             completed = true
+            setMapReadyForSearchId(event.search_id)
             setSearchMeta(event)
             setPage(targetPage)
             loadSidebarData()

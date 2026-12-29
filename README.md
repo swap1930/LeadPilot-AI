@@ -4,7 +4,7 @@
 
 ## Features Implemented
 
-- **Search-First Discovery (`/search`)**: Search businesses by category and location (or browser geolocation with explicit consent prompt) powered by OpenStreetMap Nominatim + Overpass API, with interactive Leaflet + OpenStreetMap map view, saved/recent searches, and pagination.
+- **Search-First Discovery (`/search`)**: Search businesses by category and location (or browser geolocation with explicit consent prompt) powered by OpenStreetMap Nominatim + Overpass API. Results stream to the UI as they are found, including when optional contact auto-check is enabled, with an interactive Leaflet + OpenStreetMap map view, saved/recent searches, and pagination.
 - **Honest Data & Trust Labelling**: Distinguishes `Website found`, `No website found (checked)`, `Website not checked`, and `Check failed`. Public emails, social links, and explicit WhatsApp links (`wa.me` / `api.whatsapp.com`) are extracted via DDGS + HTTPX + BeautifulSoup without fabricating contacts or assuming generic phone numbers are WhatsApp-enabled.
 - **Business Details & Research (`/businesses/:id`)**: Shows contact points with verification badges, sources, timestamps, manual contact correction, source evidence log, and an evidence-backed AI research summary.
 - **Prospects & Suppression (`/prospects`)**: Save businesses to your isolated account, add notes/tags, inspect channel eligibility, or exclude contacts (automatically hashed into `suppression_list`).
